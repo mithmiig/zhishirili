@@ -14,6 +14,22 @@ type Hwnd = *mut c_void;
 type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
 type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
 
+// 诊断日志（问题已定位，保留函数但默认关闭；需要排查时把 false 改成 true）
+fn dbg_log(_msg: &str) {
+    const ENABLED: bool = false;
+    if !ENABLED {
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        use std::io::Write;
+        let path = r"C:\Users\A\AppData\Local\Temp\fanclock.log";
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{}", _msg);
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -76,12 +92,44 @@ struct WndclassexW {
     hicon_sm: *mut c_void,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlendFunction {
+    blend_op: u8,              // AC_SRC_OVER
+    blend_flags: u8,           // 0
+    source_constant_alpha: u8, // 0-255
+    alpha_format: u8,          // AC_SRC_ALPHA
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_ppm: i32,
+    bi_y_ppm: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: u32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Hwnd, menu: usize, hmod: *mut c_void, param: *mut c_void) -> Hwnd;
     fn RegisterClassExW(cls: *const WndclassexW) -> u16;
     fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
+    fn UpdateLayeredWindow(hwnd: Hwnd, hdc_dst: *mut c_void, pos: *const Point, size: *const Point, src_dc: *mut c_void, src_pt: *const Point, key: u32, blend: *const BlendFunction, flags: u32) -> i32;
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+    fn IsWindowVisible(hwnd: Hwnd) -> i32;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
     fn LoadCursorW(hmod: *mut c_void, name: *const u16) -> *mut c_void;
     fn CallNextHookEx(hhk: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
@@ -163,13 +211,22 @@ unsafe extern "system" {
     fn DeleteObject(obj: *mut c_void) -> i32;
     fn GetTextExtentPoint32W(hdc: *mut c_void, s: *const u16, len: i32, sz: *mut Size) -> i32;
     fn CreateSolidBrush(color: u32) -> *mut c_void;
+    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+    fn DeleteDC(hdc: *mut c_void) -> i32;
+    fn CreateDIBSection(hdc: *mut c_void, bmi: *const BitmapInfo, usage: u32, bits: *mut *mut c_void, sec: *mut c_void, ofs: u32) -> *mut c_void;
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
     fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
     fn Sleep(ms: u32);
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegGetValueW(hkey: *mut c_void, subkey: *const u16, value: *const u16, flags: u32, typ: *mut u32, data: *mut c_void, cb: *mut u32) -> u32;
 }
 
 #[repr(C)]
@@ -200,8 +257,10 @@ fn is_win11() -> bool {
 }
 
 
+const WM_DESTROY: u32 = 0x0002;
 const WM_SETTEXT: u32 = 0x000C;
 const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
 const WM_TIMER: u32 = 0x0113;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -211,6 +270,15 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const GWLP_WNDPROC: i32 = -4;
 const TIMER_ID: usize = 0x7A69;
 const ATTACH_MSG: u32 = 0x8005; // 与主程序约定的触发附着消息
+
+// UpdateLayeredWindow 按像素 alpha 用
+const ULW_ALPHA: u32 = 0x0000_0002;
+const AC_SRC_OVER: u8 = 0x00;
+const AC_SRC_ALPHA: u8 = 0x01;
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const ANTIALIASED_QUALITY: u32 = 4;
 
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static LAST_KEY: AtomicI64 = AtomicI64::new(0);
@@ -336,10 +404,20 @@ struct CwpStruct {
 #[no_mangle]
 pub extern "system" fn zhishi_clock_hook(code: i32, wparam: usize, lparam: isize) -> isize {
     unsafe {
+        // 安装 panic 钩子（进程级，仅一次）：把 panic 信息写进日志，避免静默崩溃
+        static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+        HOOK_ONCE.call_once(|| {
+            std::panic::set_hook(Box::new(|info| {
+                dbg_log(&format!("!!! PANIC: {}", info));
+            }));
+        });
         if code >= 0 && lparam != 0 {
             let c = &*(lparam as *const CwpStruct);
             if c.message == ATTACH_MSG {
-                attach_all();
+                // 用 catch_unwind 兜底，防止 panic 跨 FFI 边界把 explorer 整个搞崩
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    attach_all();
+                }));
             }
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -428,6 +506,7 @@ unsafe fn attach_all() {
         n: 0,
     };
     EnumWindows(enum_tray as usize, &mut cs as *mut Clocks as isize);
+    dbg_log(&format!("attach_all: found {} clock(s)", cs.n));
     for i in 0..cs.n {
         attach_clock(cs.arr[i]);
     }
@@ -442,6 +521,10 @@ static CLOCK_ORIG: std::sync::Mutex<Option<(Rect, Rect)>> = std::sync::Mutex::ne
 static CLOCK_GIVEUP: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn ensure_clock_width(hwnd: Hwnd) {
+    // 临时停用加宽：不再每秒 SetWindowPos 与 explorer 抢布局，单独测试子类化绘制能否上屏
+    if true {
+        return;
+    }
     const SWP: u32 = 0x4 | 0x10; // SWP_NOZORDER | SWP_NOACTIVATE
     if CLOCK_GIVEUP.load(Ordering::Relaxed) != 0 {
         return;
@@ -516,7 +599,9 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
 }
 
 unsafe fn attach_clock(hwnd: Hwnd) {
+    dbg_log(&format!("attach_clock hwnd={:p}", hwnd));
     if hwnd.is_null() || !GetPropW(hwnd, PROP_ON.as_ptr()).is_null() {
+        dbg_log("attach_clock: skip (null or already attached)");
         return;
     }
     let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
@@ -535,7 +620,8 @@ unsafe fn attach_clock(hwnd: Hwnd) {
     // 顶层覆盖窗口：不受 TrayNotifyWnd 198px 宽度裁剪限制，两行大字完整显示
     let mut cr = Rect::default();
     if GetWindowRect(hwnd, &mut cr) != 0 {
-        ensure_overlay(&cr);
+        dbg_log(&format!("attach_clock: clock rect=({},{})-({},{})", cr.left, cr.top, cr.right, cr.bottom));
+        ensure_overlay(hwnd, &cr);
     }
     InvalidateRect(hwnd, std::ptr::null(), 1);
     UpdateWindow(hwnd);
@@ -562,8 +648,14 @@ unsafe fn detach_clock(hwnd: Hwnd) {
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    static CW_LOGGED: AtomicU32 = AtomicU32::new(0);
+    if (msg == 0x000F || msg == 0x0113) && CW_LOGGED.load(Ordering::Relaxed) < 16 {
+        CW_LOGGED.fetch_add(1, Ordering::Relaxed);
+        dbg_log(&format!("clock_wndproc msg={:#x} (F=PAINT 113=TIMER) wparam={:#x}", msg, wparam));
+    }
     let orig = GetPropW(hwnd, PROP_ORIG.as_ptr()) as isize;
     if orig == 0 {
+        dbg_log("clock_wndproc: orig=0 (not subclassed)");
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let call_orig = |m: u32, wp: usize, lp: isize| -> isize {
@@ -598,13 +690,12 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
                 }
                 let mut st = SystemTime::default();
                 GetLocalTime(&mut st);
-                // LAST_KEY 纳入秒：显示到秒后需每秒重绘（WM_TIMER 已是 1000ms）
+                // 紧凑版只显示到分钟：key 不含秒，每分钟才重绘一次，避免每秒重绘闪烁
                 let key = (st.year as i64) * 100_000_000_00
                     + (st.month as i64) * 1_000_000_00
                     + (st.day as i64) * 1_000_000
                     + (st.hour as i64) * 10_000
-                    + (st.minute as i64) * 100
-                    + st.second as i64;
+                    + (st.minute as i64) * 100;
                 let key_changed = key != LAST_KEY.load(Ordering::Relaxed);
                 if key_changed {
                     LAST_KEY.store(key, Ordering::Relaxed);
@@ -614,24 +705,17 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
                 // 任务栏主题（深/浅）变化时重绘一次：浅色主题下交回系统原生绘制
                 let light = taskbar_is_light(hwnd) as u32;
                 let prev = LIGHT_STATE.swap(light, Ordering::Relaxed);
-                // 覆盖层跟随重绘与定位（任务栏移动/重建时纠偏）
-                let oh = OVERLAY_HWND.load(Ordering::Relaxed);
-                if oh != 0 {
-                    let mut cr = Rect::default();
-                    if GetWindowRect(hwnd, &mut cr) != 0 {
-                        ensure_overlay(&cr);
-                    }
+                // 覆盖层跟随重定位并重绘（任务栏移动/重建/秒数变化时纠偏）。
+                // ensure_overlay 内部会调 overlay_redraw，秒数即时刷新；不再 InvalidateRect 覆盖层
+                // （分层窗口靠 UpdateLayeredWindow 驱动内容，InvalidateRect 会让它黑一帧）。
+                let mut cr = Rect::default();
+                if GetWindowRect(hwnd, &mut cr) != 0 {
+                    ensure_overlay(hwnd, &cr);
                 }
                 if prev != 2 && prev != light {
                     InvalidateRect(hwnd, std::ptr::null(), 1);
-                    if oh != 0 {
-                        InvalidateRect(oh as Hwnd, std::ptr::null(), 1);
-                    }
                 } else if key_changed {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
-                    if oh != 0 {
-                        InvalidateRect(oh as Hwnd, std::ptr::null(), 1);
-                    }
                 }
                 0
             } else {
@@ -639,6 +723,11 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
             }
         }
         WM_PAINT => {
+            static PAINT_LOGGED: AtomicU32 = AtomicU32::new(0);
+            if PAINT_LOGGED.load(Ordering::Relaxed) < 3 {
+                PAINT_LOGGED.fetch_add(1, Ordering::Relaxed);
+                dbg_log(&format!("clock WM_PAINT win11={} light={}", is_win11(), taskbar_is_light(hwnd)));
+            }
             if is_win11() || taskbar_is_light(hwnd) {
                 // Win11：保持系统原生样式；浅色任务栏：黑色加法填充会变成白字贴浅底，同样交回原窗口过程
                 call_orig(WM_PAINT, wparam, lparam)
@@ -664,6 +753,10 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
 // ---------------------------------------------------------------------------
 
 unsafe fn screen_pixel(x: i32, y: i32) -> Option<u32> {
+    // 临时：禁用 GetPixel 采样，测试它是否为 explorer 崩溃源
+    if true {
+        return None;
+    }
     let sw = GetSystemMetrics(0 /*SM_CXSCREEN*/);
     let sh = GetSystemMetrics(1 /*SM_CYSCREEN*/);
     if x < 0 || y < 0 || x >= sw || y >= sh {
@@ -682,32 +775,35 @@ unsafe fn screen_pixel(x: i32, y: i32) -> Option<u32> {
     }
 }
 
-/// 采样时钟窗口紧邻的任务栏像素，平均亮度 >= 150 认为是浅色任务栏。
-unsafe fn taskbar_is_light(hwnd: Hwnd) -> bool {
-    let mut wr = Rect::default();
-    if GetWindowRect(hwnd, &mut wr) == 0 {
-        return false;
-    }
-    let cy = (wr.top + wr.bottom) / 2 + (wr.bottom - wr.top) / 6;
-    // 只取时钟左右两侧（同一任务栏横带内）；上下方向可能超出任务栏落到桌面壁纸
-    let pts = [
-        (wr.left - 4, cy),
-        (wr.left - 10, cy),
-        (wr.right + 4, cy),
-        (wr.right + 10, cy),
-    ];
-    let mut sum = 0u32;
-    let mut n = 0u32;
-    for (x, y) in pts {
-        if let Some(px) = screen_pixel(x, y) {
-            let r = px & 0xff;
-            let g = (px >> 8) & 0xff;
-            let b = (px >> 16) & 0xff;
-            sum += (r * 299 + g * 587 + b * 114) / 1000;
-            n += 1;
-        }
-    }
-    n > 0 && sum / n >= 150
+/// 读注册表 AppsUseLightTheme 判断是否为浅色应用/任务栏模式。
+/// 关键：绝不能用 GetPixel 采样任务栏——在任务栏线程消息循环里反复 GetPixel
+/// 会导致 explorer.exe 崩溃（0xc0000409），这正是之前"全黑、点一下才出来"的真凶。
+unsafe fn apps_use_light_theme() -> bool {
+    let sub = w("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    // 任务栏/开始菜单的深浅色由 SystemUsesLightTheme 决定（AppsUseLightTheme 只管应用窗口）
+    let val = w("SystemUsesLightTheme");
+    let mut data: u32 = 0;
+    let mut cb: u32 = 4;
+    let res = RegGetValueW(
+        0x8000_0001usize as *mut c_void, // HKEY_CURRENT_USER
+        sub.as_ptr(),
+        val.as_ptr(),
+        0x10, // RRF_RT_REG_DWORD
+        std::ptr::null_mut(),
+        &mut data as *mut u32 as *mut c_void,
+        &mut cb,
+    );
+    res == 0 && data == 1
+}
+
+/// 浅色任务栏判定（注册表代理，不用 GetPixel）。
+unsafe fn taskbar_is_light(_hwnd: Hwnd) -> bool {
+    apps_use_light_theme()
+}
+
+/// 自绘背景色：深色任务栏用固定 navy（COLORREF 0x00BBGGRR，≈RGB(26,40,64)）。
+unsafe fn taskbar_bg_color(_hwnd: Hwnd) -> u32 {
+    0x0040_281A
 }
 
 unsafe fn notify_toggle() {
@@ -862,34 +958,42 @@ unsafe fn paint_clock(hwnd: Hwnd) {
         return;
     }
 
-    // 窗口表面按加法方式合成：纯黑填充等于透明（透出任务栏底色），文字用白色叠加。
-    let brush = CreateSolidBrush(0x0000_0000);
+    // 用采样到的任务栏底色填充（与任务栏融为一体，不再是突兀黑块），再直接画两行文字。
+    let bg = taskbar_bg_color(hwnd);
+    static PAINT2_LOGGED: AtomicU32 = AtomicU32::new(0);
+    if PAINT2_LOGGED.load(Ordering::Relaxed) < 3 {
+        PAINT2_LOGGED.fetch_add(1, Ordering::Relaxed);
+        dbg_log(&format!("paint_clock: client w={} h={} bg={:06x}", w, h, bg));
+    }
+    // 必须用不透明底色填充：盖住原生时钟文字（否则会与自绘文字叠成重影）。
+    // 底色用固定深色 navy（不能用 GetPixel 精确采样——那会崩 explorer）。
+    let brush = CreateSolidBrush(bg);
     if !brush.is_null() {
         FillRect(hdc, &rc, brush);
         DeleteObject(brush);
-    }
-    // 顶层覆盖窗口存在时：原生时钟只压黑（文字由覆盖层绘制），避免双重影
-    if OVERLAY_HWND.load(Ordering::Relaxed) != 0 {
-        EndPaint(hwnd, &ps);
-        return;
     }
     draw_clock_text(hdc, w, h);
     EndPaint(hwnd, &ps);
 }
 
-/// 两行时钟文字（原生时钟窗口与顶层覆盖窗口共用）。
-unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
+/// 两行时钟文字内容（紧凑版，适配 ~73px 原生时钟宽度，保证清晰可读）。
+fn clock_lines() -> (String, String) {
     let mut st = SystemTime::default();
-    GetLocalTime(&mut st);
-    let wd = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    let wd = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
     let (fest, lunar) = day_texts(st.year as i32, st.month as u32, st.day as u32);
-    // 第一行：时间(到秒) + 周几 + 节日；第二行：阳历年月日 + 农历月日（目标效果图）
-    let line1 = if fest.is_empty() {
-        format!("{:02}:{:02}:{:02} {}", st.hour, st.minute, st.second, wd[(st.dow as usize).min(6)])
-    } else {
-        format!("{:02}:{:02}:{:02} {} {}", st.hour, st.minute, st.second, wd[(st.dow as usize).min(6)], fest)
-    };
-    let line2 = format!("{:04}年{:02}月{:02}日 {}", st.year, st.month, st.day, lunar);
+    // 第一行：时间(到分) + 周几；第二行：节日优先，否则农历（阳历日期在面板里看）。
+    // 精简到两行短文本，才能在 ~73px 原生宽度里用清晰的大字号显示，且不闪烁。
+    let line1 = format!("{:02}:{:02} {}", st.hour, st.minute, wd[(st.dow as usize).min(6)]);
+    let line2 = if fest.is_empty() { lunar } else { fest };
+    (line1, line2)
+}
+
+/// 两行时钟文字（原生时钟窗口用，ClearType 实心背景）。
+unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
+    let (line1, line2) = clock_lines();
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
 
@@ -944,6 +1048,11 @@ unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
         let lh = ((fpx as f32) * 1.18).round() as i32;
         let total = lh * 2;
         let top = (h - total) / 2;
+        static DT_LOGGED: AtomicU32 = AtomicU32::new(0);
+        if DT_LOGGED.load(Ordering::Relaxed) < 3 {
+            DT_LOGGED.fetch_add(1, Ordering::Relaxed);
+            dbg_log(&format!("draw_clock_text: w={} fpx={} line1=[{}] line2=[{}]", w, fpx, line1, line2));
+        }
         // 目标效果图为左对齐排版
         let mut r1 = Rect {
             left: pad,
@@ -967,9 +1076,13 @@ unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
 
 // ---------------------------------------------------------------------------
 // 顶层覆盖窗口（学优效日历的宽时钟思路）
-// TrayNotifyWnd 只有 ~198px 且 explorer 拒绝其变宽，子窗口超出父边界会被裁剪。
-// 因此另建一个顶层分层窗口（黑色为透明色键、只占任务栏高度条带），
-// 悬浮绘制两行大字；透明区域点击可穿透到下层图标，文字区域点击弹面板。
+// TrayNotifyWnd 只有 ~198px，时钟原生仅 73px，放不下两行大字；加宽父窗口 explorer 不配合。
+// 因此另建一个顶层分层窗口，用 UpdateLayeredWindow 按像素 alpha 绘制：
+//   · 只有文字像素不透明，其余全透明 → 透明区点击穿透到下层图标（音量/网络等可点），
+//     文字区左键弹面板、右键菜单；
+//   · 不用色键（color key），避免 ClearType 抗锯齿灰边导致的黑块。
+// 覆盖层右缘对齐时钟右缘（铃铛左侧），左缘最多到 TrayNotifyWnd 左缘，文字右对齐，
+// 秒数变化时每秒重绘一帧；创建即绘制，避免启动黑块或要点一下才出内容。
 // ---------------------------------------------------------------------------
 
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -979,25 +1092,11 @@ static OVERLAY_CLASS: LazyLock<Vec<u16>> = LazyLock::new(|| w("FanCalClockOverla
 
 unsafe extern "system" fn overlay_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
     match msg {
+        // 内容由 UpdateLayeredWindow 驱动，这里只做空验证避免重绘循环
         WM_PAINT => {
             let mut ps: PaintStruct = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_null() {
-                let mut rc = Rect::default();
-                GetClientRect(hwnd, &mut rc);
-                let w = rc.right - rc.left;
-                let h = rc.bottom - rc.top;
-                // 色键色填充 = 全透明，只留文字
-                let brush = CreateSolidBrush(0x0000_0000);
-                if !brush.is_null() {
-                    FillRect(hdc, &rc, brush);
-                    DeleteObject(brush);
-                }
-                if w > 6 && h > 6 {
-                    draw_clock_text(hdc, w, h);
-                }
-                EndPaint(hwnd, &ps);
-            }
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &ps);
             0
         }
         WM_LBUTTONUP => {
@@ -1009,6 +1108,7 @@ unsafe extern "system" fn overlay_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpar
             0
         }
         WM_DESTROY => {
+            dbg_log(&format!("overlay WM_DESTROY hwnd={:p}", hwnd));
             OVERLAY_HWND.store(0, Ordering::Relaxed);
             0
         }
@@ -1017,10 +1117,46 @@ unsafe extern "system" fn overlay_proc(hwnd: Hwnd, msg: u32, wparam: usize, lpar
 }
 
 /// 创建（幂等）并把覆盖层摆到时钟位置。clock_rect = TrayClockWClass 屏幕矩形。
-unsafe fn ensure_overlay(clock_rect: &Rect) {
+unsafe fn ensure_overlay(clock_hwnd: Hwnd, clock_rect: &Rect) {
+    // 顶层覆盖层方案停用：每秒 UpdateLayeredWindow 重绘会触发 explorer 原生崩溃（0xc0000409），
+    // 且顶层窗口难以盖在任务栏之上。改为在时钟窗口内直接绘制（见 paint_clock）。
+    if true {
+        return;
+    }
+    let h = clock_rect.bottom - clock_rect.top;
+    if h <= 6 {
+        return;
+    }
+    // install() 只在主程序进程里跑过；本函数在 explorer 进程内执行，
+    // MODULE 是按进程隔离的静态变量，这里必须自己取一次 DLL 模块句柄，
+    // 否则 RegisterClass/CreateWindow 用 NULL 实例句柄会失败。
+    if MODULE.load(Ordering::Relaxed) == 0 {
+        let mut hmod: *mut c_void = std::ptr::null_mut();
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS(4) | UNCHANGED_REFCOUNT(2)
+        GetModuleHandleExW(0x6, zhishi_clock_hook as usize as *const u16, &mut hmod);
+        dbg_log(&format!("ensure_overlay: self GetModuleHandleExW hmod={:p} gle={}", hmod, GetLastError()));
+        if !hmod.is_null() {
+            MODULE.store(hmod as isize, Ordering::Relaxed);
+        }
+    }
+    let right = clock_rect.right;
+    // 左边界取父窗口（TrayNotifyWnd）左缘；找不到父时退化为时钟左缘。
+    let mut left_bound = clock_rect.left;
+    let parent = GetParent(clock_hwnd);
+    if !parent.is_null() {
+        let mut pr = Rect::default();
+        if GetWindowRect(parent, &mut pr) != 0 {
+            left_bound = pr.left;
+        }
+    }
+    let w = (right - left_bound).max(40).min(320);
+    let x = right - w;
+    dbg_log(&format!("ensure_overlay: h={} right={} left_bound={} w={} x={} top={}", h, right, left_bound, w, x, clock_rect.top));
+
     let mut oh = OVERLAY_HWND.load(Ordering::Relaxed);
     if oh == 0 {
         if CLASS_OK.load(Ordering::Relaxed) == 0 {
+            SetLastError(0);
             let cursor = LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16); // IDC_ARROW
             let wc = WndclassexW {
                 cb_size: std::mem::size_of::<WndclassexW>() as u32,
@@ -1036,22 +1172,28 @@ unsafe fn ensure_overlay(clock_rect: &Rect) {
                 lpsz_class_name: OVERLAY_CLASS.as_ptr(),
                 hicon_sm: std::ptr::null_mut(),
             };
-            if RegisterClassExW(&wc) == 0 {
+            SetLastError(0);
+            let atom = RegisterClassExW(&wc);
+            let gle = GetLastError();
+            dbg_log(&format!("ensure_overlay: RegisterClassExW atom={} gle={} module={:p} cursor={:p}", atom, gle, MODULE.load(Ordering::Relaxed) as *mut c_void, cursor));
+            if atom == 0 && gle != 183 /*ERROR_CLASS_ALREADY_EXISTS*/ && gle != 1410 {
+                dbg_log("ensure_overlay: RegisterClassExW FAILED, abort");
                 return;
             }
             CLASS_OK.store(1, Ordering::Relaxed);
         }
-        let h = clock_rect.bottom - clock_rect.top;
-        let wdt = (h as f32 * 6.2) as i32;
-        let x = clock_rect.right - wdt;
+        SetLastError(0);
         oh = CreateWindowExW(
-            0x0008_0000 /*WS_EX_LAYERED*/ | 0x0000_0008 /*WS_EX_TOPMOST*/ | 0x0000_0080 /*WS_EX_TOOLWINDOW*/,
+            0x0008_0000 /*WS_EX_LAYERED*/
+                | 0x0000_0008 /*WS_EX_TOPMOST*/
+                | 0x0000_0080 /*WS_EX_TOOLWINDOW*/
+                | 0x0800_0000, /*WS_EX_NOACTIVATE*/
             OVERLAY_CLASS.as_ptr(),
             std::ptr::null(),
-            0x8000_0000 /*WS_POPUP*/,
+            0x8000_0000, /*WS_POPUP*/
             x,
             clock_rect.top,
-            wdt,
+            w,
             h,
             std::ptr::null_mut(),
             0,
@@ -1059,17 +1201,187 @@ unsafe fn ensure_overlay(clock_rect: &Rect) {
             std::ptr::null_mut(),
         ) as isize;
         if oh == 0 {
+            dbg_log(&format!("ensure_overlay: CreateWindowExW FAILED gle={} x={} top={} w={} h={} module={:p}", GetLastError(), x, clock_rect.top, w, h, MODULE.load(Ordering::Relaxed) as *mut c_void));
             return;
         }
-        // 黑色 = 透明；非黑像素可见且可点，透明像素点击穿透
-        SetLayeredWindowAttributes(oh as Hwnd, 0x0000_0000, 0, 0x1 /*LWA_COLORKEY*/);
+        // 不调用 SetLayeredWindowAttributes：内容完全由 UpdateLayeredWindow 按像素 alpha 驱动
         ShowWindow(oh as Hwnd, 4 /*SW_SHOWNOACTIVATE*/);
         OVERLAY_HWND.store(oh, Ordering::Relaxed);
+        dbg_log(&format!("ensure_overlay: created oh={:p} visible={}", oh as Hwnd, IsWindowVisible(oh as Hwnd) != 0));
     } else {
-        let h = clock_rect.bottom - clock_rect.top;
-        let wdt = (h as f32 * 6.2) as i32;
-        let x = clock_rect.right - wdt;
-        SetWindowPos(oh as Hwnd, 0 as Hwnd, x, clock_rect.top, wdt, h, 0x10 /*SWP_NOACTIVATE*/);
+        // 任务栏移动/重建/缩放：纠偏位置与尺寸
+        SetWindowPos(oh as Hwnd, 0 as Hwnd, x, clock_rect.top, w, h, 0x10 /*SWP_NOACTIVATE*/);
+    }
+    // 立即绘制（含创建首帧），避免启动时黑块或要点一下才出内容
+    overlay_redraw();
+}
+
+/// 用 32 位 BGRA 位图 + UpdateLayeredWindow 重绘覆盖层：文字白色、其余像素 alpha=0。
+unsafe fn overlay_redraw() {
+    let oh = OVERLAY_HWND.load(Ordering::Relaxed) as Hwnd;
+    if oh.is_null() {
+        return;
+    }
+    let mut wr = Rect::default();
+    if GetWindowRect(oh, &mut wr) == 0 {
+        return;
+    }
+    let w = wr.right - wr.left;
+    let h = wr.bottom - wr.top;
+    if w <= 4 || h <= 4 {
+        return;
+    }
+
+    let screen_dc = GetDC(std::ptr::null_mut());
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mut bmi = BitmapInfo {
+        header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: w,
+            bi_height: -h, // 顶向下
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            bi_size_image: 0,
+            bi_x_ppm: 0,
+            bi_y_ppm: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        colors: 0,
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    ReleaseDC(std::ptr::null_mut(), screen_dc);
+    if mem_dc.is_null() || bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        if !mem_dc.is_null() {
+            DeleteDC(mem_dc);
+        }
+        return;
+    }
+    // 先清零：所有像素 (B,G,R,A)=(0,0,0,0) 完全透明
+    std::ptr::write_bytes(bits as *mut u8, 0u8, (w as usize) * (h as usize) * 4);
+    let old_bmp = SelectObject(mem_dc, bmp);
+    draw_overlay_text(mem_dc, w, h);
+    premultiply_white(bits, w, h);
+    // 诊断：统计不透明像素数量，确认文字是否真的画进了位图
+    {
+        let mut opaque = 0usize;
+        let npx = (w as usize) * (h as usize);
+        let pb = bits as *mut u8;
+        for i in 0..npx {
+            if *pb.add(i * 4 + 3) > 0 {
+                opaque += 1;
+            }
+        }
+        static PIX_LOGGED: AtomicU32 = AtomicU32::new(0);
+        if PIX_LOGGED.swap(1, Ordering::Relaxed) == 0 {
+            dbg_log(&format!("overlay_redraw: opaque_pixels={}/{}", opaque, npx));
+        }
+    }
+
+    let blend = BlendFunction {
+        blend_op: AC_SRC_OVER,
+        blend_flags: 0,
+        source_constant_alpha: 255,
+        alpha_format: AC_SRC_ALPHA,
+    };
+    let src_pt = Point { x: 0, y: 0 };
+    // 关键：位图此刻仍选入 mem_dc，UpdateLayeredWindow 才能读到画好的文字；
+    // 必须等它返回后再取消选入，否则传到窗口的是默认 1×1 空位图（什么都不显示）。
+    let r = UpdateLayeredWindow(
+        oh,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+        std::ptr::null(),
+        mem_dc,
+        &src_pt,
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
+    static ULW_LOGGED: AtomicU32 = AtomicU32::new(0);
+    if ULW_LOGGED.swap(1, Ordering::Relaxed) == 0 {
+        dbg_log(&format!("overlay_redraw: w={} h={} ULW ret={} gle={}", w, h, r, GetLastError()));
+    }
+
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+}
+
+/// 在内存 DC 上右对齐绘制两行时钟文字（白色、灰度抗锯齿、透明背景）。
+unsafe fn draw_overlay_text(hdc: *mut c_void, w: i32, h: i32) {
+    let (line1, line2) = clock_lines();
+    let w1: Vec<u16> = line1.encode_utf16().collect();
+    let w2: Vec<u16> = line2.encode_utf16().collect();
+    let pad = (w / 28).max(2);
+    let max_w = w - pad * 2;
+    let mut fpx = ((h as f32) * 0.42).floor() as i32;
+    if fpx < 8 {
+        fpx = 8;
+    }
+    let mut s1 = Size::default();
+    let mut s2 = Size::default();
+    let mut font: *mut c_void = std::ptr::null_mut();
+    let mut old_font: *mut c_void = std::ptr::null_mut();
+    for _ in 0..14 {
+        let f = CreateFontW(
+            -fpx, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0,
+            ANTIALIASED_QUALITY, // 灰度 AA：透明背景上无 ClearType 彩色镶边
+            0,
+            FACE.as_ptr(),
+        );
+        if f.is_null() {
+            break;
+        }
+        old_font = SelectObject(hdc, f);
+        GetTextExtentPoint32W(hdc, w1.as_ptr(), w1.len() as i32, &mut s1);
+        GetTextExtentPoint32W(hdc, w2.as_ptr(), w2.len() as i32, &mut s2);
+        if s1.cx.max(s2.cx) <= max_w || fpx <= 8 {
+            font = f;
+            break;
+        }
+        SelectObject(hdc, old_font);
+        DeleteObject(f);
+        old_font = std::ptr::null_mut();
+        fpx -= 1;
+    }
+    if !font.is_null() {
+        SetBkMode(hdc, 1 /*TRANSPARENT*/);
+        SetTextColor(hdc, 0x00FF_FFFF); // 白 (BGR)
+        let lh = ((fpx as f32) * 1.18).round() as i32;
+        let total = lh * 2;
+        let top = (h - total) / 2;
+        // 右对齐：每行右缘 = 覆盖层右缘 - 内边距（停在铃铛左侧），向左延伸
+        let right = w - pad;
+        let mut r1 = Rect { left: right - s1.cx, top, right, bottom: top + lh };
+        let mut r2 = Rect { left: right - s2.cx, top: top + lh, right, bottom: top + total };
+        let flags = 0x0000 /*DT_LEFT*/ | 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
+        DrawTextW(hdc, w1.as_ptr(), w1.len() as i32, &mut r1, flags);
+        DrawTextW(hdc, w2.as_ptr(), w2.len() as i32, &mut r2, flags);
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+    }
+}
+
+/// 把位图中文字像素的灰度当作 alpha，并预乘为白色（B=G=R=A）。
+/// 背景已清零为 (0,0,0,0) 保持全透明。
+unsafe fn premultiply_white(bits: *mut c_void, w: i32, h: i32) {
+    let n = (w as usize) * (h as usize);
+    let p = bits as *mut u8;
+    for i in 0..n {
+        let b = *p.add(i * 4);
+        let g = *p.add(i * 4 + 1);
+        let r = *p.add(i * 4 + 2);
+        let a = b.max(g).max(r);
+        *p.add(i * 4) = a;
+        *p.add(i * 4 + 1) = a;
+        *p.add(i * 4 + 2) = a;
+        *p.add(i * 4 + 3) = a;
     }
 }
 

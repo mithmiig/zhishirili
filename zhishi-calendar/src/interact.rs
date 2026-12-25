@@ -376,7 +376,10 @@ impl Ui {
             }
             Hot::Opt(mode) => self.click_mode(mode),
             Hot::StChip(i) => self.click_chip(i),
-            Hot::StInput => self.focus_input(),
+            Hot::StInput => {
+                self.focus_input();
+                self.request_edit(1);
+            }
             Hot::SgItem(i) => self.pick_suggest(i),
             Hot::AutoStart => {
                 if let Some(st) = &mut self.settings {
@@ -416,12 +419,14 @@ impl Ui {
                     st.qw_focus = Some(0);
                     st.focus = false;
                 }
+                self.request_edit(2);
             }
             Hot::QwKeyInput => {
                 if let Some(st) = &mut self.settings {
                     st.qw_focus = Some(1);
                     st.focus = false;
                 }
+                self.request_edit(3);
             }
             Hot::TrayToggle => {
                 if let Some(st) = &mut self.settings {
@@ -455,7 +460,7 @@ impl Ui {
                     tm.picker = None;
                     tm.focus = true;
                 }
-                self.acts.push(Act::GrabFocus);
+                self.request_edit(0);
             }
             Hot::TodoTimeClear => {
                 if let Some(tm) = &mut self.todos_modal {
@@ -615,6 +620,85 @@ impl Ui {
             lat: it.lat,
             lon: it.lon,
         });
+    }
+
+    /// 请求宿主在指定输入框位置弹出系统编辑框（解决自绘窗口输入法候选窗错位问题）。
+    fn request_edit(&mut self, kind: u8) {
+        if let Some(r) = self.edit_rects[kind as usize].get() {
+            let text = match kind {
+                0 => self.todos_modal.as_ref().map(|tm| tm.input.clone()).unwrap_or_default(),
+                1 => self.settings.as_ref().map(|st| st.query.clone()).unwrap_or_default(),
+                2 => self.settings.as_ref().map(|st| st.qw_host.clone()).unwrap_or_default(),
+                _ => self.settings.as_ref().map(|st| st.qw_key.clone()).unwrap_or_default(),
+            };
+            self.edit_req.set(Some((kind, r, text)));
+            self.acts.push(Act::GrabFocus);
+        }
+    }
+
+    /// 系统编辑框内容变化回传。
+    pub fn on_edit_text(&mut self, kind: u8, text: String) {
+        match kind {
+            0 => {
+                if let Some(tm) = &mut self.todos_modal {
+                    tm.input = text;
+                }
+            }
+            1 => {
+                if let Some(st) = &mut self.settings {
+                    st.query = text;
+                }
+                self.on_query_changed();
+            }
+            2 => {
+                if let Some(st) = &mut self.settings {
+                    st.qw_host = text;
+                }
+            }
+            _ => {
+                if let Some(st) = &mut self.settings {
+                    st.qw_key = text;
+                }
+            }
+        }
+    }
+
+    /// 系统编辑框回车：执行提交动作，返回是否需要收起编辑框。
+    pub fn edit_enter(&mut self, kind: u8) {
+        match kind {
+            0 => self.add_todo_from_input(),
+            1 => {
+                let has = self.settings.as_ref().map_or(false, |st| st.suggest.as_ref().map_or(false, |l| !l.is_empty()));
+                if has {
+                    self.pick_suggest(0);
+                }
+            }
+            2 | 3 => self.commit_qw_creds(),
+            _ => {}
+        }
+    }
+
+    /// 编辑框被收起（Esc / 点击别处）：同步失焦状态并按需提交。
+    pub fn edit_closed(&mut self, kind: u8) {
+        match kind {
+            0 => {
+                if let Some(tm) = &mut self.todos_modal {
+                    tm.focus = false;
+                }
+            }
+            1 => {
+                if let Some(st) = &mut self.settings {
+                    st.focus = false;
+                }
+            }
+            2 | 3 => {
+                self.commit_qw_creds();
+                if let Some(st) = &mut self.settings {
+                    st.qw_focus = None;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// 打开待办弹窗：date=Some 当天编辑；None 总览。

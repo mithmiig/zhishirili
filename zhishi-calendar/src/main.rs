@@ -208,6 +208,110 @@ unsafe extern "system" {
     fn SetWindowsHookExW(idhook: i32, proc: usize, hmod: *mut c_void, tid: u32) -> isize;
     fn UnhookWindowsHookEx(hhk: isize) -> i32;
     fn CallNextHookEx(hhk: isize, ncode: i32, wparam: usize, lparam: isize) -> isize;
+    fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: *mut c_void, menu: usize, hinst: *mut c_void, param: *mut c_void) -> *mut c_void;
+    fn GetWindowTextW(hwnd: *mut c_void, buf: *mut u16, max: i32) -> i32;
+    fn SetWindowTextW(hwnd: *mut c_void, text: *const u16) -> i32;
+    fn SendMessageW(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
+    fn GetParent(hwnd: *mut c_void) -> *mut c_void;
+    fn CallWindowProcW(orig: *mut c_void, hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: *mut c_void, idx: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: *mut c_void, idx: i32, val: isize) -> isize;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, family: u32, face: *const u16) -> *mut c_void;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
+    fn CreateSolidBrush(color: u32) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+}
+
+// ---------------------------------------------------------------------------
+// 系统编辑框覆盖层：自绘输入框无法让输入法候选窗跟随（TSF 只认真实编辑控件），
+// 因此在点击输入框时于其位置弹出一个透明的标准 EDIT 控件承载输入，
+// 内容变化实时回传到自绘状态。参考优效日历的 edit + TSF 方案。
+// ---------------------------------------------------------------------------
+
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const SW_HIDE_CONST: i32 = 0;
+const WM_COMMAND: u32 = 0x0111;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_SETFONT: u32 = 0x0030;
+const EN_CHANGE: u32 = 0x0300;
+const BN_CLICKED: u32 = 0;
+const WM_APP_EDIT_CLOSE: u32 = 0x8010;
+
+static EDIT_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static EDIT_ORIG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static EDIT_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static EDIT_FONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+unsafe extern "system" fn edit_subclass(hwnd: *mut c_void, msg: u32, wp: usize, lp: isize) -> isize {
+    // Esc：通知父窗口收起并同步失焦状态
+    if msg == 0x0100 /*WM_KEYDOWN*/ && wp == 0x1B {
+        let parent = GetParent(hwnd);
+        SendMessageW(parent, WM_APP_EDIT_CLOSE, 0, 0);
+        return 0;
+    }
+    CallWindowProcW(EDIT_ORIG.load(Ordering::Relaxed) as *mut c_void, hwnd, msg, wp, lp)
+}
+
+/// 在面板逻辑矩形处显示系统编辑框。
+unsafe fn show_overlay_edit(parent: *mut c_void, kind: u8, rect: (f32, f32, f32, f32), text: &str, scale: f32) {
+    let (x, y, w, h) = (
+        (rect.0 * scale).round() as i32,
+        (rect.1 * scale).round() as i32,
+        (rect.2 * scale).round() as i32,
+        (rect.3 * scale).round() as i32,
+    );
+    let cls = wide16("EDIT");
+    let mut e = EDIT_HWND.load(Ordering::Relaxed);
+    if e == 0 {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let font_h = (13.0 * scale).round() as i32;
+        let face = wide16("Microsoft YaHei UI");
+        let font = CreateFontW(-font_h, 0, 0, 0, 400, 0, 0, 0, 134 /*GB2312_CHARSET*/, 0, 0, 5, 0x20 /*FF_DONTCARE*/, face.as_ptr());
+        EDIT_FONT.store(font as isize, Ordering::Relaxed);
+        e = CreateWindowExW(
+            0x200 /*WS_EX_CLIENTEDGE 关闭用 0*/ & 0,
+            cls.as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            x, y, w, h,
+            parent, 0, hinst, std::ptr::null_mut(),
+        ) as isize;
+        if e == 0 {
+            return;
+        }
+        let orig = SetWindowLongPtrW(e as *mut c_void, -4 /*GWLP_WNDPROC*/, edit_subclass as usize as isize);
+        EDIT_ORIG.store(orig, Ordering::Relaxed);
+        EDIT_HWND.store(e, Ordering::Relaxed);
+        if font != std::ptr::null_mut() {
+            SendMessageW(e as *mut c_void, WM_SETFONT, font as usize, 1);
+        }
+    }
+    let eh = e as *mut c_void;
+    EDIT_KIND.store(kind, Ordering::Relaxed);
+    let t = wide16(text);
+    SetWindowTextW(eh, t.as_ptr());
+    SetWindowPos(eh, std::ptr::null_mut(), x, y, w, h, 0x0040 /*SWP_SHOWWINDOW*/);
+    SetFocus(eh);
+}
+
+fn hide_overlay_edit() {
+    let e = EDIT_HWND.load(Ordering::Relaxed);
+    if e != 0 {
+        unsafe { ShowWindow(e as *mut c_void, SW_HIDE_CONST) };
+    }
+}
+
+/// ColorF(0..1) → COLORREF。
+fn colorref(c: windows_canvas::ColorF) -> u32 {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    q(c.r) | (q(c.g) << 8) | (q(c.b) << 16)
 }
 
 #[repr(C)]
@@ -1092,6 +1196,7 @@ impl App {
 
     fn hide_panel(&mut self) {
         unsafe {
+            hide_overlay_edit();
             KillTimer(self.hwnd, 2);
             ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -1117,13 +1222,14 @@ impl App {
                         let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
                         let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
                         SetForegroundWindow(self.hwnd);
-                        SetFocus(self.hwnd);
                         if attached {
                             AttachThreadInput(my_tid, fg_tid, 0);
                         }
-                        // 光标已随窗口创建，这里只需确保显示
-                        if self.ui.caret.get().is_some() {
-                            ShowCaret(self.hwnd);
+                        // 有编辑框请求 → 弹出系统 EDIT 覆盖层（输入法候选窗随之定位）
+                        if let Some((kind, rect, text)) = self.ui.edit_req.take() {
+                            show_overlay_edit(self.hwnd, kind, rect, &text, self.scale);
+                        } else {
+                            SetFocus(self.hwnd);
                         }
                     }
                 }
@@ -1720,6 +1826,14 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             None
         }
         WM_LBUTTONDOWN => {
+            // 面板收到按下 = 点击在编辑框之外：收起编辑框并同步失焦
+            if EDIT_HWND.load(Ordering::Relaxed) != 0 {
+                let kind = EDIT_KIND.load(Ordering::Relaxed);
+                hide_overlay_edit();
+                if let Ok(mut a) = app.try_borrow_mut() {
+                    a.ui.edit_closed(kind);
+                }
+            }
             let mut a = app.borrow_mut();
             let (px, py) = lp_xy(lparam);
             let sc = a.scale;
@@ -1808,13 +1922,81 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             }
             Some(0)
         }
-        // 输入法开始组字：把候选窗拉到输入光标处
-        0x028D /*WM_IME_STARTCOMPOSITION*/ => {
-            let a = app.borrow();
-            if let Some((cx, cy)) = a.ui.caret.get() {
-                unsafe { set_ime_caret_pos(hwnd as *mut c_void, (cx * a.scale).round() as i32, (cy * a.scale).round() as i32 + (24.0 * a.scale) as i32) };
+        // 系统编辑框：内容变化 / 回车提交 / Esc 收起
+        WM_COMMAND => {
+            let code = ((wparam >> 16) & 0xFFFF) as u32;
+            let id = (wparam & 0xFFFF) as u32;
+            let ctl = lparam as *mut c_void;
+            let e = EDIT_HWND.load(Ordering::Relaxed);
+            if e != 0 && !ctl.is_null() && ctl as isize == e {
+                let kind = EDIT_KIND.load(Ordering::Relaxed);
+                if code == EN_CHANGE {
+                    let mut buf = [0u16; 512];
+                    let n = unsafe { GetWindowTextW(ctl, buf.as_mut_ptr(), buf.len() as i32) };
+                    let s = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                    let mut a = app.borrow_mut();
+                    a.ui.on_edit_text(kind, s);
+                    a.flush_acts();
+                    wake_ui();
+                } else if code == BN_CLICKED && id == 0 {
+                    // 回车（编辑框未设 ES_WANTRETURN 时 Enter 发 BN_CLICKED）
+                    {
+                        let mut a = app.borrow_mut();
+                        a.ui.edit_enter(kind);
+                        a.flush_acts();
+                    }
+                    if kind != 0 {
+                        hide_overlay_edit();
+                        unsafe { SetFocus(hwnd as *mut c_void) };
+                    } else {
+                        // 待办：保持编辑框打开以便连续添加，清空其文本
+                        let empty = wide16("");
+                        unsafe {
+                            SetWindowTextW(e as *mut c_void, empty.as_ptr());
+                            SetFocus(e as *mut c_void);
+                        }
+                    }
+                    wake_ui();
+                }
             }
-            None
+            Some(0)
+        }
+        WM_APP_EDIT_CLOSE => {
+            let kind = EDIT_KIND.load(Ordering::Relaxed);
+            hide_overlay_edit();
+            unsafe { SetFocus(hwnd as *mut c_void) };
+            {
+                let mut a = app.borrow_mut();
+                a.ui.edit_closed(kind);
+                a.flush_acts();
+            }
+            wake_ui();
+            Some(0)
+        }
+        // 编辑框配色跟随面板主题
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as *mut c_void;
+            let (bg, fg) = {
+                let t = theme::pal();
+                (colorref(t.surface), colorref(t.text))
+            };
+            unsafe {
+                SetTextColor(hdc, fg);
+                SetBkColor(hdc, bg);
+            }
+            static BRUSH: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+            static BRUSH_CLR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xFFFF_FFFF);
+            let cur = BRUSH_CLR.load(Ordering::Relaxed);
+            if cur != bg {
+                let old = BRUSH.swap(0, Ordering::SeqCst);
+                if old != 0 {
+                    unsafe { DeleteObject(old as *mut c_void) };
+                }
+                let b = unsafe { CreateSolidBrush(bg) };
+                BRUSH.store(b as isize, Ordering::Relaxed);
+                BRUSH_CLR.store(bg, Ordering::Relaxed);
+            }
+            Some(BRUSH.load(Ordering::Relaxed) as isize)
         }
         WM_TIMER => {
             // 守卫定时器：鼠标按下且位于面板外 → 自动收起（比等待失活更可靠）

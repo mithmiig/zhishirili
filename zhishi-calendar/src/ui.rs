@@ -167,6 +167,10 @@ pub struct Ui {
     pub last_cell: Option<(usize, f64)>,
     /// 输入光标位置（面板逻辑坐标；宿主换算后设置 GDI 光标，供输入法候选窗定位）
     pub caret: std::cell::Cell<Option<(f32, f32)>>,
+    /// 各输入框在面板中的矩形（绘制时记录，x/y/w/h 逻辑坐标）：0=待办输入 1=城市搜索 2=和风Host 3=和风Key
+    pub edit_rects: [std::cell::Cell<Option<(f32, f32, f32, f32)>>; 4],
+    /// 点击输入框后向宿主请求弹出系统编辑框覆盖层：(kind, 面板逻辑矩形, 初始文本)
+    pub edit_req: std::cell::Cell<Option<(u8, (f32, f32, f32, f32), String)>>,
     /// 高度不足时的左右布局
     pub landscape: bool,
     /// 设置页内容可滚动的最大距离（绘制时更新，供滚轮事件限制范围）
@@ -230,6 +234,8 @@ impl Ui {
             reminder_anim: None,
             last_cell: None,
             caret: std::cell::Cell::new(None),
+            edit_rects: [std::cell::Cell::new(None), std::cell::Cell::new(None), std::cell::Cell::new(None), std::cell::Cell::new(None)],
+            edit_req: std::cell::Cell::new(None),
             landscape: false,
             settings_max_scroll: std::cell::Cell::new(0.0),
             hot_off: std::cell::Cell::new((0.0, 0.0)),
@@ -592,6 +598,7 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
     if is_day {
         let (bx, by, bw, bh) = (x + 14.0, cy + 4.0, width - 28.0 - 64.0, 32.0f32);
         ui.add_hot(Hot::TodosInput, bx, by, bw, bh);
+        ui.edit_rects[0].set(Some((bx, by, bw, bh)));
         p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().panel_top);
         if tm.focus {
             p.stroke_rrect(s, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.5, pal().accent, 1.0);
@@ -660,18 +667,23 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
             let cw2 = p.text_width(&t_cl, cl);
             p.text(s, x + 44.0 + 164.0 + (56.0 - cw2) / 2.0, ry + (26.0 - p.text_height(&t_cl)) / 2.0, cl, &t_cl, pal().text2);
         }
-        // 下拉面板：0-23 时 / 0-59 分 数字网格，点击选择
+        // 下拉面板：0-23 时 / 0-59 分 数字网格，点击选择；整体钳制在面板范围内
         if let Some(kind) = tm.picker {
             let count = if kind == 0 { 24 } else { 60 };
-            let cols = 6u32;
+            let cols = if kind == 0 { 6u32 } else { 10u32 };
             let rows = (count as f32 / cols as f32).ceil() as u32;
-            let cell = 30.0f32;
+            let cell = if kind == 0 { 30.0f32 } else { 24.0f32 };
             let px = x + 44.0;
-            let py = ry + 30.0;
             let pw2 = cols as f32 * cell + 8.0;
             let ph2 = rows as f32 * cell + 8.0;
-            // 超出弹窗底部时向上翻
-            let py = if py + ph2 > y + h + 140.0 { (ry - ph2 - 4.0).max(y + 40.0) } else { py };
+            // 优先向下展开，超出面板底部则向上翻，最后钳进面板范围
+            let mut py = ry + 30.0;
+            if py + ph2 > ph - 8.0 {
+                py = (ry - ph2 - 4.0).max(88.0);
+            }
+            if py + ph2 > ph - 8.0 {
+                py = (ph - 8.0 - ph2).max(88.0);
+            }
             p.shadow_rrect(s, px, py, pw2, ph2, 8.0, 12.0, 6.0, pal().pop_shadow());
             p.fill_rrect(s, px, py, pw2, ph2, 8.0, pal().surface);
             p.inset_border(s, px, py, pw2, ph2, 8.0, pal().line(0.10), 1.0);

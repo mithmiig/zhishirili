@@ -430,7 +430,8 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
     if h <= 6 {
         return;
     }
-    let target = ((h as f32) * 4.6).round() as i32;
+    // 目标宽度随任务栏高度缩放（加宽让字号可以更大）
+    let target = ((h as f32) * 5.4).round() as i32;
     let parent = GetParent(hwnd);
     if parent.is_null() {
         return;
@@ -839,9 +840,9 @@ unsafe fn paint_clock(hwnd: Hwnd) {
     let w2: Vec<u16> = line2.encode_utf16().collect();
 
     // 字号自适应：以窗口高度为基准尽量放大（两行 + 行距需装进任务栏高度），宽度放不下时逐级缩小
-    let pad = (w / 16).max(2);
+    let pad = (w / 24).max(2);
     let max_w = w - pad * 2;
-    let mut fpx = ((h as f32) * 0.34).floor() as i32;
+    let mut fpx = ((h as f32) * 0.36).floor() as i32;
     if fpx < 8 {
         fpx = 8;
     }

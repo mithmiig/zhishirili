@@ -483,6 +483,8 @@ fn draw_provider_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, c
 fn draw_qw_input(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, bx: f32, by: f32, bw: f32, placeholder: &str, value: &str, focused: bool, hot: Hot) {
     let bh = 32.0f32;
     ui.add_hot(hot, bx, by, bw, bh);
+    let idx = if matches!(hot, Hot::QwHostInput) { 2 } else { 3 };
+    ui.edit_rects[idx].set(Some((bx, by, bw, bh)));
     p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
     if focused {
         p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);
@@ -511,6 +513,7 @@ fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w
     // 搜索框
     let (bx, by, bw, bh) = (0.0f32, CITY_SEARCH_Y, col_w, 32.0f32);
     ui.add_hot(Hot::StInput, bx, by, bw, bh);
+    ui.edit_rects[1].set(Some((bx, by, bw, bh)));
     p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
     if st.focus {
         p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);

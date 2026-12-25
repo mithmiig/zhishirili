@@ -4,7 +4,13 @@ use windows_canvas::Rect;
 
 use crate::anim::{ease, OneShot};
 use crate::calendar::Date;
-use crate::ui::{Picker, PickerKind, Ui, WxModal, WxView};
+use crate::todo;
+use crate::ui::{Picker, PickerKind, TodosModal, Ui, WxModal, WxView};
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetDoubleClickTime() -> u32;
+}
 use crate::ui_settings::{Settings, StTab, WxMode};
 use crate::ui_wx::WxTab;
 
@@ -51,6 +57,33 @@ pub enum Hot {
     Layout(u8),
     /// 「天气位置」旁问号：悬停显示说明气泡
     Help,
+    /// 天气数据源选择（0=Open-Meteo 1=和风）
+    WxProvider(u8),
+    /// 和风 API Host 输入框
+    QwHostInput,
+    /// 和风 API Key 输入框
+    QwKeyInput,
+    /// 「显示托盘图标」开关
+    TrayToggle,
+    /// 标题栏「待办」总览入口
+    TodosBtn,
+    /// 待办弹窗遮罩 / 对话框
+    TodosMask,
+    TodosDialog,
+    TodosClose,
+    TodosTab(u8),
+    TodosToggle(u64),
+    TodosDel(u64),
+    TodosInput,
+    TodosAddBtn,
+    /// 黄历区当天待办：勾选 / 删除 / 添加
+    AlTodoToggle(u64),
+    AlTodoDel(u64),
+    AlTodoAdd,
+    /// 到点提醒面板
+    RemindMask,
+    RemindDone(u64),
+    RemindSnooze(u64),
 }
 
 /// 需要宿主（窗口 / 网络 / 持久化）处理的动作。
@@ -79,6 +112,14 @@ pub enum Act {
     SetTheme(u8),
     /// 切换布局（0=自动 1=竖版 2=左右）
     SetLayout(u8),
+    /// 切换天气数据源（0=Open-Meteo 1=和风）
+    SetWxProvider(u8),
+    /// 保存和风凭据（回车或失焦时提交；仅写本机配置）
+    SaveQwCreds { host: String, key: String },
+    /// 切换托盘图标显隐
+    SetTrayIcon(bool),
+    /// 待办数据变化（宿主负责落盘 todos.json）
+    TodosChanged,
 }
 
 impl Ui {
@@ -273,6 +314,16 @@ impl Ui {
                 if let Some(c) = self.cells.get(i) {
                     let d = c.date;
                     self.select_date(d);
+                    // 双击判定：系统双击时间内同一格二次点击 → 打开当天待办弹窗（辅入口）。
+                    // 第一次单击已执行选中，属可接受；限定同一 Cell 避免「快速连点两天」误触发。
+                    let dbl_ms = unsafe { GetDoubleClickTime() }.max(200) as f64 / 1000.0;
+                    let is_dbl = self.last_cell.map_or(false, |(li, lt)| li == i && self.now - lt <= dbl_ms);
+                    if is_dbl {
+                        self.last_cell = None;
+                        self.open_todos(Some(d));
+                    } else {
+                        self.last_cell = Some((i, self.now));
+                    }
                 }
             }
             Hot::PickerNav(d) => {
@@ -333,6 +384,85 @@ impl Ui {
                     self.acts.push(Act::SetLayout(i));
                 }
             }
+            Hot::WxProvider(i) => {
+                if let Some(st) = &mut self.settings {
+                    if st.wx_provider != i {
+                        st.wx_provider = i;
+                        st.qw_focus = None;
+                        self.wx_provider = i;
+                        st.scroll = 0.0;
+                        self.acts.push(Act::SetWxProvider(i));
+                    }
+                }
+            }
+            Hot::QwHostInput => {
+                if let Some(st) = &mut self.settings {
+                    st.qw_focus = Some(0);
+                    st.focus = false;
+                }
+            }
+            Hot::QwKeyInput => {
+                if let Some(st) = &mut self.settings {
+                    st.qw_focus = Some(1);
+                    st.focus = false;
+                }
+            }
+            Hot::TrayToggle => {
+                if let Some(st) = &mut self.settings {
+                    let v = !st.tray_icon;
+                    st.tray_icon = v;
+                    self.tray_icon = v;
+                    self.acts.push(Act::SetTrayIcon(v));
+                }
+            }
+            Hot::TodosBtn => self.open_todos(None),
+            Hot::TodosMask => self.close_todos(),
+            Hot::TodosDialog => {}
+            Hot::TodosClose => self.close_todos(),
+            Hot::TodosTab(i) => {
+                if let Some(tm) = &mut self.todos_modal {
+                    tm.tab = i;
+                }
+            }
+            Hot::TodosToggle(id) | Hot::AlTodoToggle(id) => {
+                todo::toggle(&mut self.todos, id);
+                self.acts.push(Act::TodosChanged);
+                self.rebuild();
+            }
+            Hot::TodosDel(id) | Hot::AlTodoDel(id) => {
+                todo::remove(&mut self.todos, id);
+                self.acts.push(Act::TodosChanged);
+                self.rebuild();
+            }
+            Hot::TodosInput => {
+                if let Some(tm) = &mut self.todos_modal {
+                    tm.focus = true;
+                }
+            }
+            Hot::TodosAddBtn => self.add_todo_from_input(),
+            Hot::AlTodoAdd => {
+                let d = self.selected;
+                self.open_todos(Some(d));
+            }
+            Hot::RemindMask => {
+                self.reminder = None;
+                self.reminder_anim = None;
+            }
+            Hot::RemindDone(id) => {
+                todo::toggle(&mut self.todos, id);
+                self.reminder = None;
+                self.reminder_anim = None;
+                self.acts.push(Act::TodosChanged);
+                self.rebuild();
+            }
+            Hot::RemindSnooze(id) => {
+                let hm = crate::api::local_hm_parts();
+                todo::snooze(&mut self.todos, id, self.today, hm);
+                self.reminder = None;
+                self.reminder_anim = None;
+                self.acts.push(Act::TodosChanged);
+                self.rebuild();
+            }
         }
 
         // 2) 点击日历头部以外区域 → 收起年月选择器
@@ -357,6 +487,18 @@ impl Ui {
                 st.suggest = None;
                 st.focus = false;
             }
+            // 和风输入框失焦 → 提交凭据（仅写本机配置）
+            if !matches!(h, Hot::QwHostInput | Hot::QwKeyInput) && st.qw_focus.is_some() {
+                st.qw_focus = None;
+                self.commit_qw_creds();
+            }
+        }
+    }
+
+    /// 提交和风凭据编辑副本。
+    fn commit_qw_creds(&mut self) {
+        if let Some(st) = &self.settings {
+            self.acts.push(Act::SaveQwCreds { host: st.qw_host.trim().to_string(), key: st.qw_key.trim().to_string() });
         }
     }
 
@@ -415,6 +557,43 @@ impl Ui {
         });
     }
 
+    /// 打开待办弹窗：date=Some 当天编辑；None 总览。
+    fn open_todos(&mut self, date: Option<Date>) {
+        self.close_picker();
+        let mut a = OneShot::new(0.2);
+        a.fire(self.now);
+        let tab = self.todos_modal.as_ref().map(|m| m.tab).unwrap_or(0);
+        self.todos_modal = Some(TodosModal {
+            date,
+            tab,
+            input: String::new(),
+            focus: date.is_some(),
+            anim: a,
+        });
+    }
+
+    fn close_todos(&mut self) {
+        self.todos_modal = None;
+    }
+
+    /// 提交输入框内容（回车 / 添加按钮）。
+    fn add_todo_from_input(&mut self) {
+        let Some(tm) = &self.todos_modal else { return };
+        let Some(date) = tm.date else { return };
+        let raw = tm.input.clone();
+        let (time, text) = todo::parse_time_prefix(&raw);
+        if text.trim().is_empty() {
+            return;
+        }
+        if todo::add(&mut self.todos, date, text, time).is_some() {
+            if let Some(tm) = &mut self.todos_modal {
+                tm.input.clear();
+            }
+            self.acts.push(Act::TodosChanged);
+            self.rebuild();
+        }
+    }
+
     // ------------------------------------------------------------------
     // 面板状态切换
     // ------------------------------------------------------------------
@@ -425,6 +604,10 @@ impl Ui {
         if let Some(st) = &mut self.settings {
             st.geo_failed = self.geo_failed;
             st.auto_start = self.auto_start;
+            st.wx_provider = self.wx_provider;
+            st.qw_host = self.qw_host.clone();
+            st.qw_key = self.qw_key.clone();
+            st.tray_icon = self.tray_icon;
         }
         self.settings_anim.fire(self.now);
         self.search_due = None;
@@ -545,6 +728,58 @@ impl Ui {
 
     /// 键盘按下（WM_KEYDOWN）；返回是否已处理（拦截系统默认行为）。
     pub fn key_down(&mut self, vk: u32) -> bool {
+        // 和风凭据输入框获得焦点时的编辑键
+        if let Some(st) = &mut self.settings {
+            if st.qw_focus.is_some() {
+                match vk {
+                    Self::VK_ESCAPE => {
+                        st.qw_focus = None;
+                        self.commit_qw_creds();
+                        return true;
+                    }
+                    Self::VK_RETURN => {
+                        st.qw_focus = None;
+                        self.commit_qw_creds();
+                        return true;
+                    }
+                    Self::VK_BACK => {
+                        match st.qw_focus {
+                            Some(0) => {
+                                st.qw_host.pop();
+                            }
+                            Some(1) => {
+                                st.qw_key.pop();
+                            }
+                            _ => {}
+                        }
+                        return true;
+                    }
+                    _ => return true, // 输入框聚焦时吞掉其余按键，避免误触日历快捷键
+                }
+            }
+        }
+        // 待办弹窗 / 到点提醒的编辑键
+        if let Some(tm) = &mut self.todos_modal {
+            if tm.focus {
+                match vk {
+                    Self::VK_ESCAPE => {
+                        tm.focus = false;
+                        return true;
+                    }
+                    Self::VK_RETURN => {
+                        self.add_todo_from_input();
+                        return true;
+                    }
+                    Self::VK_BACK => {
+                        if let Some(tm) = &mut self.todos_modal {
+                            tm.input.pop();
+                        }
+                        return true;
+                    }
+                    _ => return true,
+                }
+            }
+        }
         // 搜索框获得焦点时的编辑键
         if self.in_search_input() {
             match vk {
@@ -579,6 +814,15 @@ impl Ui {
         }
 
         if vk == Self::VK_ESCAPE {
+            if self.reminder.is_some() {
+                self.reminder = None;
+                self.reminder_anim = None;
+                return true;
+            }
+            if self.todos_modal.is_some() {
+                self.close_todos();
+                return true;
+            }
             if self.settings.as_ref().map_or(false, |st| st.suggest.is_some()) {
                 if let Some(st) = &mut self.settings {
                     st.suggest = None;
@@ -640,10 +884,29 @@ impl Ui {
 
     /// 字符输入（WM_CHAR）。
     pub fn char_input(&mut self, ch: char) {
-        if !self.in_search_input() {
+        if ch.is_control() {
             return;
         }
-        if ch.is_control() {
+        // 待办输入框
+        if let Some(tm) = &mut self.todos_modal {
+            if tm.focus {
+                if tm.input.chars().count() < 80 {
+                    tm.input.push(ch);
+                }
+                return;
+            }
+        }
+        // 和风凭据输入框
+        if let Some(st) = &mut self.settings {
+            if let Some(k) = st.qw_focus {
+                let (field, cap) = if k == 0 { (&mut st.qw_host, 100usize) } else { (&mut st.qw_key, 200usize) };
+                if field.chars().count() < cap {
+                    field.push(ch);
+                }
+                return;
+            }
+        }
+        if !self.in_search_input() {
             return;
         }
         if let Some(st) = &mut self.settings {

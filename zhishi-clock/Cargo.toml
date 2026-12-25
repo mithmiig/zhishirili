@@ -1,15 +1,18 @@
 [package]
 name = "zhishi-clock"
-version = "1.1.6"
+version = "1.2.1"
 edition = "2021"
-description = "知时日历的任务栏时钟注入模块（被主程序加载）"
-authors = ["Mad-hu"]
+description = "凡日历的任务栏时钟注入模块（被主程序加载）"
+authors = ["mithmiig"]
 license = "MIT"
-repository = "https://github.com/Mad-hu/zhishi-calendar"
+repository = "https://github.com/mithmiig/zhishirili"
 
 [lib]
 name = "zhishi_clock"
 crate-type = ["cdylib"]
+
+[dependencies]
+tyme4rs = "1.5"
 
 [profile.release]
 opt-level = "z"

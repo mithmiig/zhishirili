@@ -265,10 +265,14 @@ const WM_ACTIVATE: u32 = 0x0006;
 const WM_CLOSE: u32 = 0x0010;
 const WM_NULL: u32 = 0x0000;
 const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
 const NIM_DELETE: u32 = 2;
 const NIF_MESSAGE: u32 = 0x01;
 const NIF_ICON: u32 = 0x02;
 const NIF_TIP: u32 = 0x04;
+const NIF_STATE: u32 = 0x08;
+const NIS_HIDDEN: u32 = 0x01;
+const NIS_SHAREDICON: u32 = 0x02;
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
@@ -303,18 +307,36 @@ fn load_tray_icon() -> *mut c_void {
     }
 }
 
-fn add_tray_icon(hwnd: *mut c_void) {
+fn add_tray_icon(hwnd: *mut c_void, visible: bool) {
     let hicon = load_tray_icon();
     let mut nid: NotifyIconData = unsafe { std::mem::zeroed() };
     nid.cb_size = std::mem::size_of::<NotifyIconData>() as u32;
     nid.hwnd = hwnd;
     nid.u_id = 1;
-    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_STATE;
     nid.u_callback_message = WM_APP_TRAY;
     nid.h_icon = hicon;
-    set_tip(&mut nid.sz_tip, "知时日历 v1.0.0");
+    set_tip(&mut nid.sz_tip, concat!("凡日历 v", env!("CARGO_PKG_VERSION")));
+    // 凡日历默认隐藏托盘图标（NIS_HIDDEN）：交互走任务栏时钟的左键/右键；
+    // 设置页「显示托盘图标」开关可随时找回。
+    nid.dw_state = if visible { NIS_SHAREDICON } else { NIS_HIDDEN | NIS_SHAREDICON };
+    nid.dw_state_mask = NIS_HIDDEN | NIS_SHAREDICON;
     unsafe {
         Shell_NotifyIconW(NIM_ADD, &mut nid);
+    }
+}
+
+/// 运行时切换托盘图标显隐（设置页开关触发）。
+fn set_tray_visible(hwnd: *mut c_void, visible: bool) {
+    let mut nid: NotifyIconData = unsafe { std::mem::zeroed() };
+    nid.cb_size = std::mem::size_of::<NotifyIconData>() as u32;
+    nid.hwnd = hwnd;
+    nid.u_id = 1;
+    nid.u_flags = NIF_STATE;
+    nid.dw_state = if visible { NIS_SHAREDICON } else { NIS_HIDDEN | NIS_SHAREDICON };
+    nid.dw_state_mask = NIS_HIDDEN | NIS_SHAREDICON;
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
     }
 }
 
@@ -488,6 +510,31 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
     }
 
     match state.as_str() {
+        "todos" | "todos_ov" | "remind" => {
+            // 截图验收：注入演示待办（仅离屏截图路径生效）
+            use zhishi_calendar::todo::Todo;
+            ui.todos = vec![
+                Todo { id: 1, date: today, text: "取快递".into(), time: Some((9, 0)), done: false, notified: true },
+                Todo { id: 2, date: today, text: "写周报".into(), time: Some((18, 0)), done: false, notified: false },
+                Todo { id: 3, date: today, text: "买菜".into(), time: None, done: true, notified: false },
+                Todo { id: 4, date: today.add_days(2), text: "牙医复诊".into(), time: Some((14, 30)), done: false, notified: false },
+            ];
+            ui.rebuild();
+            let mut a = zhishi_calendar::anim::OneShot::done();
+            a.fire(0.0);
+            if state == "todos" {
+                ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
+                    date: Some(today), tab: 0, input: String::new(), focus: false, anim: a,
+                });
+            } else if state == "todos_ov" {
+                ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
+                    date: None, tab: 2, input: String::new(), focus: false, anim: a,
+                });
+            } else {
+                ui.reminder = Some(zhishi_calendar::ui::Reminder { id: 2 });
+                ui.reminder_anim = Some(a);
+            }
+        }
         "settings" | "settings_city" | "settings_sug" | "settings_sug6" | "about" | "settings_help" => {
             use zhishi_calendar::ui_settings::{Settings, StTab, WxMode};
             let mut st = Settings::new(WxMode::Auto, "北京");
@@ -496,6 +543,16 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             let auto_on = std::env::var("ZHISHI_AUTOSTART").as_deref() != Ok("0");
             ui.auto_start = auto_on;
             st.auto_start = auto_on;
+            // 截图验收：ZHISHI_QW=1 模拟已配置和风数据源（仅离屏截图路径生效）
+            if std::env::var("ZHISHI_QW").as_deref() == Ok("1") {
+                st.wx_provider = 1;
+                ui.wx_provider = 1;
+                st.qw_host = "abcd1234.qweatherapi.com".into();
+                st.qw_key = "demo-key-0123456789".into();
+                ui.qw_host.clone_from(&st.qw_host);
+                ui.qw_key.clone_from(&st.qw_key);
+            }
+            st.tray_icon = ui.tray_icon;
             match state.as_str() {
                 "settings_city" => {
                     st.mode = WxMode::City;
@@ -745,10 +802,15 @@ impl App {
         self.wx_loading = true;
         let spawn = std::thread::Builder::new()
             .stack_size(256 * 1024)
-            .spawn(move || {
-                let res = api::fetch_weather(&c2);
-                let _ = tx.send(NetMsg::Wx { seq, city: c2, res });
-                wake_ui();
+            .spawn({
+                let provider = self.cfg.wx_provider.clone();
+                let qhost = self.cfg.qw_host.clone();
+                let qkey = self.cfg.qw_key.clone();
+                move || {
+                    let res = api::fetch_weather(&c2, &provider, &qhost, &qkey);
+                    let _ = tx.send(NetMsg::Wx { seq, city: c2, res });
+                    wake_ui();
+                }
             });
         let _ = spawn;
     }
@@ -888,7 +950,8 @@ impl App {
     /// 在线拉取一次节假日数据（本地无缓存或未覆盖下一年时；失败静默回退内置数据）。
     fn request_holiday_check(&mut self) {
         let tx = self.tx.clone();
-        holiday::spawn_fetch(move |res| {
+        let year = self.ui.today.y;
+        holiday::spawn_fetch(year, move |res| {
             let _ = tx.send(NetMsg::Holiday(res));
             wake_ui();
         });
@@ -1002,6 +1065,9 @@ impl App {
         let acts = self.ui.take_acts();
         for a in acts {
             match a {
+                Act::TodosChanged => {
+                    zhishi_calendar::todo::save(&self.ui.todos);
+                }
                 Act::CloseWindow => {
                     self.hide_panel();
                 }
@@ -1079,6 +1145,30 @@ impl App {
                         st.scroll = 0.0;
                     }
                     wake_ui();
+                }
+                Act::SetWxProvider(i) => {
+                    self.cfg.wx_provider = if i == 1 { "qweather".into() } else { "openmeteo".into() };
+                    store::save(&self.cfg);
+                    // 立即用新数据源刷新天气
+                    let c = self.city.clone();
+                    self.request_wx(c);
+                }
+                Act::SaveQwCreds { host, key } => {
+                    if self.cfg.qw_host != host || self.cfg.qw_key != key {
+                        self.cfg.qw_host = host.clone();
+                        self.cfg.qw_key = key.clone();
+                        self.ui.qw_host = host;
+                        self.ui.qw_key = key;
+                        store::save(&self.cfg);
+                        // 凭据变化后刷新（Host/Key 留空会自动回退 Open-Meteo）
+                        let c = self.city.clone();
+                        self.request_wx(c);
+                    }
+                }
+                Act::SetTrayIcon(v) => {
+                    self.cfg.tray_icon = v;
+                    store::save(&self.cfg);
+                    set_tray_visible(self.hwnd, v);
                 }
                 Act::UpdateAction => {
                     if matches!(self.ui.update, UpdateUi::Ready { .. }) && self.update_zip.is_some() {
@@ -1691,7 +1781,7 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
 fn run() -> windows_canvas::Result<()> {
     // `zhishi-calendar.exe --exit`：安装包 / 更新流程用来请正在运行的实例正常退出（还原时钟并卸载钩子）
     if std::env::args().any(|a| a == "--exit") {
-        let title = wide16("知时日历");
+        let title = wide16("凡日历");
         let w = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
         if !w.is_null() {
             unsafe { PostMessageW(w, WM_APP_EXIT, 0, 0) };
@@ -1719,6 +1809,14 @@ fn run() -> windows_canvas::Result<()> {
     let mut cfg = store::load();
     // 布局：自动=屏幕可用高度不足时使用左右布局；竖版 / 左右 按用户偏好
     ui.layout = store::layout_index(&cfg.layout);
+    // 天气源与托盘偏好同步到视图层
+    ui.wx_provider = if cfg.wx_provider == "qweather" { 1 } else { 0 };
+    ui.qw_host = cfg.qw_host.clone();
+    ui.qw_key = cfg.qw_key.clone();
+    ui.tray_icon = cfg.tray_icon;
+    // 待办数据加载（视图侧副本；变更由 flush_acts 落盘）
+    ui.todos = zhishi_calendar::todo::load();
+    ui.rebuild();
     ui.landscape = match ui.layout {
         1 => false,
         2 => true,
@@ -1794,7 +1892,7 @@ fn run() -> windows_canvas::Result<()> {
         stale_detach_tries: 0,
     }));
     let app_msg = app.clone();
-    let window = Window::new("知时日历")
+    let window = Window::new("凡日历")
         .client_size(dpi_pixels(W, sys_scale), dpi_pixels(H, sys_scale))
         .style(WS_POPUP)
         .ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW)
@@ -1827,7 +1925,8 @@ fn run() -> windows_canvas::Result<()> {
         )
     };
     MOUSE_HOOK.store(mhook, Ordering::Relaxed);
-    add_tray_icon(hwnd as *mut c_void);
+    let tray_visible = app.borrow().cfg.tray_icon;
+    add_tray_icon(hwnd as *mut c_void, tray_visible);
     {
         let mut a = app.borrow_mut();
         a.hwnd = hwnd as *mut c_void;
@@ -1841,10 +1940,8 @@ fn run() -> windows_canvas::Result<()> {
                 a.request_locate();
             }
         }
-        // 启动后后台检查更新（测试可用 ZHISHI_NO_UPDATE=1 关闭；商店版内部直接跳过）
-        if std::env::var("ZHISHI_NO_UPDATE").is_err() {
-            a.request_update_check();
-        }
+        // 凡日历：启动时不再自动检查更新（避免被上游版本覆盖）；
+        // 手动入口保留在「设置 → 关于」，更新源已指向自己的 fork。
         if need_holiday && std::env::var("ZHISHI_NO_HOLIDAY").is_err() {
             a.request_holiday_check();
         }
@@ -2015,6 +2112,28 @@ fn run() -> windows_canvas::Result<()> {
             }
             a.ui.step(now);
             a.flush_acts();
+            // 到点主动提醒：今日待办中 time <= now 且未提醒 → 弹置顶面板（休眠唤醒后同样补触发）
+            if !a.mock_mode && a.ui.reminder.is_none() {
+                let hm = (hms.0 as u8, hms.1 as u8);
+                let due = zhishi_calendar::todo::due_now(&a.ui.todos, today, hm);
+                if let Some(id) = due.first().copied() {
+                    zhishi_calendar::todo::mark_notified(&mut a.ui.todos, id);
+                    let mut anim = zhishi_calendar::anim::OneShot::new(0.2);
+                    anim.fire(a.ui.now);
+                    a.ui.reminder = Some(zhishi_calendar::ui::Reminder { id });
+                    a.ui.reminder_anim = Some(anim);
+                    zhishi_calendar::todo::save(&a.ui.todos);
+                    // 面板未显示时强制弹出，确保提醒可见
+                    if !a.visible {
+                        a.show_panel();
+                    }
+                }
+                // 跨日重置：昨日未触发的带时刻项不再自动弹
+                if date_changed {
+                    zhishi_calendar::todo::day_rollover(&mut a.ui.todos, today);
+                    zhishi_calendar::todo::save(&a.ui.todos);
+                }
+            }
             if now - a.last_clock_check >= 3.0 {
                 a.ensure_clock(now);
             }

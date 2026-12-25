@@ -47,6 +47,16 @@ pub struct Settings {
     pub auto_start: bool,
     /// 内容区滚动偏移（像素）
     pub scroll: f32,
+    /// 天气数据源：0=Open-Meteo 1=和风
+    pub wx_provider: u8,
+    /// 和风 API Host（编辑副本，回车或失焦时保存）
+    pub qw_host: String,
+    /// 和风 API Key（编辑副本，仅本机保存）
+    pub qw_key: String,
+    /// 当前聚焦的和风输入框：None=无 0=Host 1=Key
+    pub qw_focus: Option<u8>,
+    /// 显示托盘图标开关
+    pub tray_icon: bool,
 }
 
 pub const QUICK_CITIES: [&str; 6] = ["北京", "上海", "广州", "深圳", "杭州", "成都"];
@@ -64,6 +74,11 @@ impl Settings {
             chips: QUICK_CITIES.to_vec(),
             auto_start: true,
             scroll: 0.0,
+            wx_provider: 0,
+            qw_host: String::new(),
+            qw_key: String::new(),
+            qw_focus: None,
+            tray_icon: false,
         }
     }
 }
@@ -105,7 +120,7 @@ fn card_gap(ui: &Ui) -> f32 {
 /// 两列时右列第一张卡片 / 竖版单列「通用」区第一张卡片的 y
 const GEN_CARDS_2COL: f32 = 38.0;
 
-const HELP_TEXT: &str = "天气数据来自 Open-Meteo（备用源 wttr.in，均失败时显示上次缓存）。自动定位通过 IP 归属地估算城市，仅用于获取天气，不会保存或上传。";
+const HELP_TEXT: &str = "天气数据可在「天气数据源」选择 Open-Meteo（免注册）或和风天气（需在设置填写专属 API Host 与 Key，凭据仅保存在本机）。未选和风时仍会自动补取和风花粉过敏指数（若已配置）。自动定位通过 IP 归属地估算城市，仅用于获取天气，不会保存或上传。";
 const HELP_W: f32 = 238.0;
 const POP_LH: f32 = 18.4;
 
@@ -144,15 +159,28 @@ fn layout_card_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
 }
 
 fn gen_cards_h(p: &Painter, ui: &Ui, col_w: f32) -> f32 {
-    card_h(ui) * 2.0 + card_gap(ui) * 2.0 + layout_card_h(p, ui, col_w)
+    card_h(ui) * 3.0 + card_gap(ui) * 3.0 + layout_card_h(p, ui, col_w)
 }
 
 /// 天气位置区（含城市搜索区）的高度
 fn weather_end_y(st: &Settings) -> f32 {
-    if st.mode == WxMode::City {
-        CITY_END
+    prov_end(st)
+}
+
+// ---- 天气数据源区（和风 / Open-Meteo 选择 + 凭据输入）----
+
+/// 数据源区顶部 y（位于天气位置/城市区之下）
+fn prov_top(st: &Settings) -> f32 {
+    let base = if st.mode == WxMode::City { CITY_END } else { OPTS_TOP + OPT_H };
+    base + 14.0
+}
+/// 数据源区底部 y（含输入框与提示）
+fn prov_end(st: &Settings) -> f32 {
+    let pt = prov_top(st);
+    if st.wx_provider == 1 {
+        pt + 22.0 + 52.0 + 10.0 + 32.0 + 8.0 + 32.0 + 6.0 + 30.0
     } else {
-        OPTS_TOP + OPT_H
+        pt + 22.0 + 52.0 + 4.0
     }
 }
 
@@ -408,6 +436,69 @@ fn draw_weather(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: 
     if st.mode == WxMode::City {
         draw_city_area(p, s, st, ui, col_w);
     }
+    draw_provider_area(p, s, st, ui, col_w);
+}
+
+/// 天气数据源区：Open-Meteo / 和风 单选 + 和风凭据输入（仅本机保存）
+fn draw_provider_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
+    let pt = prov_top(st);
+    let t_label = Ts::new(11.5, W_NORMAL, 0.0).ls(0.4);
+    p.text(s, 0.0, pt, "天气数据源", &t_label, pal().text3);
+
+    let cw = (col_w - OPT_GAP) / 2.0;
+    let t_opt_t = Ts::new(12.5, W_SEMI, 0.0);
+    let t_opt_d = Ts::new(11.0, W_NORMAL, 0.0);
+    let opts = [
+        (0u8, "Open-Meteo", "免注册（备用 wttr.in）"),
+        (1u8, "和风天气", "需专属 Host 与 Key"),
+    ];
+    let oy = pt + 22.0;
+    for (i, (idx, title, desc)) in opts.iter().enumerate() {
+        let x = i as f32 * (cw + OPT_GAP);
+        let checked = st.wx_provider == *idx;
+        ui.add_hot(Hot::WxProvider(*idx), x, oy, cw, OPT_H);
+        if checked {
+            p.fill_rrect(s, x, oy, cw, OPT_H, 10.0, pal().opt_sel_bg);
+            p.inset_border(s, x, oy, cw, OPT_H, 10.0, pal().accent_border_strong, 1.5);
+        } else {
+            p.fill_rrect(s, x, oy, cw, OPT_H, 10.0, pal().surface);
+            p.inset_border(s, x, oy, cw, OPT_H, 10.0, pal().line(0.06), 1.0);
+        }
+        draw_radio(p, s, x + 10.0, oy + 10.0, checked);
+        p.text(s, x + 32.0, oy + 9.0, title, &t_opt_t, pal().text);
+        p.text_trim(s, x + 32.0, oy + 28.0, cw - 38.0, desc, &t_opt_d, pal().text3);
+    }
+
+    if st.wx_provider != 1 {
+        return;
+    }
+    let iy = oy + OPT_H + 10.0;
+    draw_qw_input(p, s, st, ui, 0.0, iy, col_w, "API Host，如 abcd1234.qweatherapi.com", &st.qw_host.clone(), st.qw_focus == Some(0), Hot::QwHostInput);
+    draw_qw_input(p, s, st, ui, 0.0, iy + 40.0, col_w, "API Key（仅保存在本机）", &st.qw_key.clone(), st.qw_focus == Some(1), Hot::QwKeyInput);
+    let t_hint = Ts::new(10.5, W_NORMAL, 14.0);
+    p.text_wrap(s, 0.0, iy + 86.0, col_w, "在和风控制台「设置-开发者信息」获取专属 API Host；Key 在项目详情中查看。留空则自动回退 Open-Meteo。", &t_hint, pal().text3, 14.0);
+}
+
+/// 设置页文本输入行（复用城市搜索框样式）。
+fn draw_qw_input(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, bx: f32, by: f32, bw: f32, placeholder: &str, value: &str, focused: bool, hot: Hot) {
+    let bh = 32.0f32;
+    ui.add_hot(hot, bx, by, bw, bh);
+    p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
+    if focused {
+        p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);
+        p.stroke_rrect(s, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.5, pal().accent, 1.0);
+    } else {
+        p.inset_border(s, bx, by, bw, bh, 8.0, pal().line(0.10), 1.0);
+    }
+    let t_input = Ts::new(12.0, W_NORMAL, 0.0);
+    let ih = p.text_height(&t_input);
+    let iy = by + (bh - ih) / 2.0;
+    if value.is_empty() {
+        p.text_trim(s, bx + 11.0, iy, bw - 22.0, placeholder, &t_input, pal().placeholder);
+    } else {
+        p.text_trim(s, bx + 11.0, iy, bw - 22.0, value, &t_input, pal().text);
+    }
+    let _ = st;
 }
 
 fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w: f32) {
@@ -600,9 +691,29 @@ fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x
         p.fill_ellipse(s, kx, ty + th / 2.0, 8.0, 8.0, WHITE);
     }
 
+    // 显示托盘图标（凡日历默认隐藏；关闭时可随时打开找回）
+    {
+        let ty0 = y0 + ch + gap;
+        ui.add_hot(Hot::TrayToggle, x0, ty0, col_w, ch);
+        let hv = ui.ham(Hot::TrayToggle);
+        p.fill_rrect(s, x0, ty0, col_w, ch, 10.0, pal().surface);
+        let border = if hv > 0.001 { mix(pal().line(0.06), pal().accent_text, hv * 0.6) } else { pal().line(0.06) };
+        p.inset_border(s, x0, ty0, col_w, ch, 10.0, border, 1.0);
+        p.text(s, x0 + 14.0, ty0 + 10.5 + off, "显示托盘图标", &t_opt_t, pal().text);
+        p.text(s, x0 + 14.0, ty0 + 30.2 + off, "关闭后仍可右键任务栏时钟退出", &t_desc, pal().text3);
+        let (tw, th) = (40.0f32, 22.0f32);
+        let tx = x0 + col_w - 14.0 - tw;
+        let ty = ty0 + (ch - th) / 2.0;
+        let on = st.tray_icon;
+        let track = if on { pal().accent } else { pal().toggle_off };
+        p.fill_rrect(s, tx, ty, tw, th, 11.0, track);
+        let kx = if on { tx + tw - 11.0 } else { tx + 11.0 };
+        p.fill_ellipse(s, kx, ty + th / 2.0, 8.0, 8.0, WHITE);
+    }
+
     // 外观：跟随系统 / 浅色 / 深色
     {
-        let ay = y0 + ch + gap;
+        let ay = y0 + (ch + gap) * 2.0;
         p.fill_rrect(s, x0, ay, col_w, ch, 10.0, pal().surface);
         p.inset_border(s, x0, ay, col_w, ch, 10.0, pal().line(0.06), 1.0);
         p.text(s, x0 + 14.0, ay + 10.5 + off, "外观", &t_opt_t, pal().text);
@@ -617,7 +728,7 @@ fn draw_general_cards(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, x
 
     // 布局：自动 / 竖版 / 左右（第二行展示当前说明，自动换行）
     {
-        let ly = y0 + (ch + gap) * 2.0;
+        let ly = y0 + (ch + gap) * 3.0;
         let lh = layout_card_h(p, ui, col_w);
         let lp = layout_pad_top(ui);
         p.fill_rrect(s, x0, ly, col_w, lh, 10.0, pal().surface);
@@ -678,12 +789,12 @@ fn draw_about_left(p: &Painter, s: &DrawingSession, col_w: f32, foot_y: f32) {
     p.shadow_rrect(s, lx, ly, 56.0, 56.0, 15.0, 10.0, 7.0, rgba(0, 103, 192, 0.5));
     p.fill_rrect_linear(s, lx, ly, 56.0, 56.0, 15.0, 135.0, &[(0.0, pal().about_logo_a), (1.0, pal().about_logo_b)]);
     let t_logo = Ts::new(27.0, W_BOLD, 0.0).fam("STKaiti");
-    let lw = p.text_width(&t_logo, "知");
+    let lw = p.text_width(&t_logo, "凡");
     let lh = p.text_height(&t_logo);
-    p.text(s, lx + (56.0 - lw) / 2.0 - 0.5, ly + (56.0 - lh) / 2.0 - 2.5, "知", &t_logo, WHITE);
+    p.text(s, lx + (56.0 - lw) / 2.0 - 0.5, ly + (56.0 - lh) / 2.0 - 2.5, "凡", &t_logo, WHITE);
 
     let t_name = Ts::new(17.0, W_BOLD, 0.0).ls(1.5);
-    p.text_center(s, cx, 88.5, "知时日历", &t_name, pal().text);
+    p.text_center(s, cx, 88.5, "凡日历", &t_name, pal().text);
     let t_ver = Ts::new(11.5, W_NORMAL, 0.0);
     let ver_text = format!("版本 {}", env!("CARGO_PKG_VERSION"));
     p.text_center(s, cx, 114.3, &ver_text, &t_ver, pal().text3);
@@ -809,7 +920,7 @@ fn draw_repo_card(p: &Painter, s: &DrawingSession, ui: &Ui, y: f32, w: f32) {
     p.text(s, 12.0, y + 16.0, "项目主页", &t_title, pal().text);
 
     let t_sub = Ts::new(11.5, W_NORMAL, 18.0);
-    p.text(s, 12.0, y + 47.0, "知时日历已开源在 GitHub", &t_sub, pal().text2);
+    p.text(s, 12.0, y + 47.0, "凡日历已开源在 GitHub", &t_sub, pal().text2);
     p.text(s, 12.0, y + 65.0, "欢迎 Star、反馈问题；仓库内有赞助二维码", &t_sub, pal().text2);
 
     let t_note = Ts::new(10.5, W_NORMAL, 0.0);

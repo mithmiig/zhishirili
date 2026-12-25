@@ -2,7 +2,7 @@
 //!
 //! 由主程序 `LoadLibrary` 后调用 `zhishi_clock_install()` 注入任务栏线程：
 //! 子类化 `TrayClockWClass` 窗口，拦截绘制为两行（时间+星期 / 日期），
-//! 并拦截左键单击，通知知时日历主窗口弹出/收起面板。
+//! 并拦截左键单击，通知凡日历主窗口弹出/收起面板。
 
 #![allow(non_snake_case, unused)]
 
@@ -103,6 +103,10 @@ unsafe extern "system" {
     fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> *mut c_void;
     fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32;
     fn FillRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
+    fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn GetParent(hwnd: Hwnd) -> Hwnd;
+    fn MapWindowPoints(from: Hwnd, to: Hwnd, pts: *mut Point, n: u32) -> i32;
+    fn GetDoubleClickTime() -> u32;
 }
 
 #[repr(C)]
@@ -201,7 +205,7 @@ static CLS_SHELL: LazyLock<Vec<u16>> = LazyLock::new(|| w("Shell_TrayWnd"));
 static CLS_SECONDARY: LazyLock<Vec<u16>> = LazyLock::new(|| w("Shell_SecondaryTrayWnd"));
 static CLS_NOTIFY: LazyLock<Vec<u16>> = LazyLock::new(|| w("TrayNotifyWnd"));
 static CLS_CLOCK: LazyLock<Vec<u16>> = LazyLock::new(|| w("TrayClockWClass"));
-static MAIN_TITLE: LazyLock<Vec<u16>> = LazyLock::new(|| w("知时日历"));
+static MAIN_TITLE: LazyLock<Vec<u16>> = LazyLock::new(|| w("凡日历"));
 const TOGGLE_MSG_ID: u32 = 0x8006;
 const DETACH_MSG_ID: u32 = 0x8007;
 const MENU_MSG_ID: u32 = 0x8008;
@@ -405,20 +409,48 @@ unsafe fn attach_all() {
     }
 }
 
+/// 加宽时钟窗口以容纳两行文本（右缘锚定、向左扩展；子窗口坐标需换算到父窗口）。
+/// explorer 在任务栏重建 / DPI 变化时可能重置宽度，因此 WM_TIMER 里每秒比对纠偏。
+/// 注意：这是系统级窗口改动，装好后必须人工验证托盘图标排布是否被遮挡。
+unsafe fn ensure_clock_width(hwnd: Hwnd) {
+    let mut wr = Rect::default();
+    if GetWindowRect(hwnd, &mut wr) == 0 {
+        return;
+    }
+    let h = wr.bottom - wr.top;
+    if h <= 6 {
+        return;
+    }
+    let cur = wr.right - wr.left;
+    // 目标宽度随任务栏高度缩放（100% 缩放下 48px 任务栏 → 约 210px，覆盖「17:50:45 星期五 圣诞节」）
+    let target = ((h as f32) * 4.4).round() as i32;
+    if cur >= target - 2 {
+        return;
+    }
+    // 时钟是 TrayNotifyWnd 的子窗口：屏幕坐标 → 父窗口客户区坐标
+    let parent = GetParent(hwnd);
+    let mut pt = Point { x: wr.left, y: wr.top };
+    if !parent.is_null() {
+        MapWindowPoints(std::ptr::null_mut(), parent, &mut pt, 1);
+    }
+    // SWP_NOZORDER(0x4) | SWP_NOACTIVATE(0x10)
+    SetWindowPos(hwnd, std::ptr::null_mut(), pt.x - (target - cur), pt.y, target, h, 0x4 | 0x10);
+}
+
 unsafe fn attach_clock(hwnd: Hwnd) {
     if hwnd.is_null() || !GetPropW(hwnd, PROP_ON.as_ptr()).is_null() {
         return;
     }
     let orig = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
     if orig == 0 {
-        return;
-    }
+        return;    }
     SetPropW(hwnd, PROP_ORIG.as_ptr(), orig as *mut c_void);
     SetPropW(hwnd, PROP_ON.as_ptr(), 1 as *mut c_void);
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, clock_wndproc as usize as isize);
     SetTimer(hwnd, TIMER_ID, 1000, 0);
     LAST_KEY.store(0, Ordering::Relaxed);
     LIGHT_STATE.store(2, Ordering::Relaxed);
+    ensure_clock_width(hwnd);
     InvalidateRect(hwnd, std::ptr::null(), 1);
     UpdateWindow(hwnd);
 }
@@ -479,15 +511,19 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
                 }
                 let mut st = SystemTime::default();
                 GetLocalTime(&mut st);
-                let key = (st.year as i64) * 100_000_000
-                    + (st.month as i64) * 1_000_000
-                    + (st.day as i64) * 10_000
-                    + (st.hour as i64) * 100
-                    + st.minute as i64;
+                // LAST_KEY 纳入秒：显示到秒后需每秒重绘（WM_TIMER 已是 1000ms）
+                let key = (st.year as i64) * 100_000_000_00
+                    + (st.month as i64) * 1_000_000_00
+                    + (st.day as i64) * 1_000_000
+                    + (st.hour as i64) * 10_000
+                    + (st.minute as i64) * 100
+                    + st.second as i64;
                 let key_changed = key != LAST_KEY.load(Ordering::Relaxed);
                 if key_changed {
                     LAST_KEY.store(key, Ordering::Relaxed);
                 }
+                // 宽度可能被 explorer 重置（任务栏重建/缩放），每秒纠偏
+                ensure_clock_width(hwnd);
                 // 任务栏主题（深/浅）变化时重绘一次：浅色主题下交回系统原生绘制
                 let light = taskbar_is_light(hwnd) as u32;
                 let prev = LIGHT_STATE.swap(light, Ordering::Relaxed);
@@ -590,6 +626,123 @@ unsafe fn notify_menu() {
 }
 
 // ---------------------------------------------------------------------------
+// 农历与节日（路线 A：DLL 自包含，用 tyme4rs 本地计算，不依赖主进程）
+// 规则与主程序 calendar.rs 保持一致，注意双向同步。
+// ---------------------------------------------------------------------------
+
+use tyme4rs::tyme::solar::SolarDay;
+use tyme4rs::tyme::Culture;
+
+const L_MONTH: [&str; 12] = ["正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "冬", "腊"];
+const L_DAY_1_10: [&str; 10] = ["初", "十", "廿", "三", "四", "五", "六", "七", "八", "九"];
+
+fn lunar_day_name(d: i32) -> String {
+    if d <= 10 {
+        format!("初{}", ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"][d as usize - 1])
+    } else if d < 20 {
+        format!("十{}", ["一", "二", "三", "四", "五", "六", "七", "八", "九"][d as usize - 11])
+    } else if d == 20 {
+        "二十".to_string()
+    } else if d < 30 {
+        format!("廿{}", ["一", "二", "三", "四", "五", "六", "七", "八", "九"][d as usize - 21])
+    } else {
+        "三十".to_string()
+    }
+}
+
+fn lunar_month_cn(month: i32, is_leap: bool) -> String {
+    format!("{}{}月", if is_leap { "闰" } else { "" }, L_MONTH[(month - 1).clamp(0, 11) as usize])
+}
+
+/// 公历节日表（比主程序旧表更全，含圣诞节；与 calendar.rs SOLAR_FEST 保持同步）。
+const SOLAR_FEST: [(u32, u32, &str); 12] = [
+    (1, 1, "元旦"),
+    (2, 14, "情人节"),
+    (3, 8, "妇女节"),
+    (5, 1, "劳动节"),
+    (5, 4, "青年节"),
+    (6, 1, "儿童节"),
+    (7, 1, "建党节"),
+    (8, 1, "建军节"),
+    (9, 10, "教师节"),
+    (10, 1, "国庆节"),
+    (12, 24, "平安夜"),
+    (12, 25, "圣诞节"),
+];
+
+fn lunar_festival(month: i32, day: i32, is_leap: bool, month_days: i32) -> &'static str {
+    if is_leap {
+        return "";
+    }
+    match (month, day) {
+        (1, 1) => "春节",
+        (1, 15) => "元宵节",
+        (5, 5) => "端午节",
+        (7, 7) => "七夕",
+        (8, 15) => "中秋节",
+        (9, 9) => "重阳节",
+        (12, 8) => "腊八节",
+        (12, d) if d == month_days => "除夕",
+        _ => "",
+    }
+}
+
+/// 当日展示信息：(节日名, 农历「冬月十七」式短写)。
+fn day_texts(y: i32, m: u32, d: u32) -> (String, String) {
+    let s = SolarDay::from_ymd(y as isize, m as usize, d as usize);
+    let l = s.get_lunar_day();
+    let is_leap = l.get_lunar_month().is_leap();
+    let lm = l.get_month().abs() as i32;
+    let ld = l.get_day() as i32;
+    let lmd = l.get_lunar_month().get_day_count() as i32;
+    let mut fest = SOLAR_FEST
+        .iter()
+        .find(|(fm, fd, _)| *fm == m && *fd == d)
+        .map(|(_, _, n)| n.to_string())
+        .unwrap_or_default();
+    if fest.is_empty() {
+        fest = lunar_festival(lm, ld, is_leap, lmd).to_string();
+    }
+    if fest.is_empty() {
+        let td = s.get_term_day();
+        if td.get_day_index() == 0 {
+            fest = td.get_solar_term().get_name();
+        }
+    }
+    let lunar = format!("{}{}", lunar_month_cn(lm, is_leap), lunar_day_name(ld));
+    (fest, lunar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_texts_xmas_2026() {
+        // 与主程序/目标效果图一致：2026-12-25 = 农历冬月十七，圣诞节
+        let (fest, lunar) = day_texts(2026, 12, 25);
+        assert_eq!(fest, "圣诞节");
+        assert_eq!(lunar, "冬月十七");
+    }
+
+    #[test]
+    fn day_texts_lunar_festival() {
+        // 2026-02-17 = 农历正月初一（春节）
+        let (fest, lunar) = day_texts(2026, 2, 17);
+        assert_eq!(fest, "春节");
+        assert_eq!(lunar, "正月初一");
+    }
+
+    #[test]
+    fn day_texts_plain_day() {
+        // 无节日无节气时留空，农历正常
+        let (fest, lunar) = day_texts(2026, 12, 26);
+        assert_eq!(fest, "");
+        assert_eq!(lunar, "冬月十八");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 绘制（完全自绘：填任务栏底色 + 两行文字）
 // ---------------------------------------------------------------------------
 
@@ -618,8 +771,14 @@ unsafe fn paint_clock(hwnd: Hwnd) {
     let mut st = SystemTime::default();
     GetLocalTime(&mut st);
     let wd = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
-    let line1 = format!("{:02}:{:02} {}", st.hour, st.minute, wd[(st.dow as usize).min(6)]);
-    let line2 = format!("{:04}-{:02}-{:02}", st.year, st.month, st.day);
+    let (fest, lunar) = day_texts(st.year as i32, st.month as u32, st.day as u32);
+    // 第一行：时间(到秒) + 周几 + 节日；第二行：阳历年月日 + 农历月日（目标效果图）
+    let line1 = if fest.is_empty() {
+        format!("{:02}:{:02}:{:02} {}", st.hour, st.minute, st.second, wd[(st.dow as usize).min(6)])
+    } else {
+        format!("{:02}:{:02}:{:02} {} {}", st.hour, st.minute, st.second, wd[(st.dow as usize).min(6)], fest)
+    };
+    let line2 = format!("{:04}年{:02}月{:02}日 {}", st.year, st.month, st.day, lunar);
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
 
@@ -673,19 +832,20 @@ unsafe fn paint_clock(hwnd: Hwnd) {
         let lh = ((fpx as f32) * 1.42).round() as i32;
         let total = lh * 2;
         let top = (h - total) / 2;
+        // 目标效果图为左对齐排版
         let mut r1 = Rect {
-            left: 0,
+            left: pad,
             top,
-            right: w,
+            right: w - pad,
             bottom: top + lh,
         };
         let mut r2 = Rect {
-            left: 0,
+            left: pad,
             top: top + lh,
-            right: w,
+            right: w - pad,
             bottom: top + total,
         };
-        let flags = 0x0001 /*DT_CENTER*/ | 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
+        let flags = 0x0000 /*DT_LEFT*/ | 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
         DrawTextW(hdc, w1.as_ptr(), w1.len() as i32, &mut r1, flags);
         DrawTextW(hdc, w2.as_ptr(), w2.len() as i32, &mut r2, flags);
         SelectObject(hdc, old_font);

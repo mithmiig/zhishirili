@@ -143,6 +143,34 @@ pub struct Hour {
     pub pop: Option<f32>,
 }
 
+/// 花粉过敏指数（和风 /v7/indices/1d?type=7）。
+/// 注意：和风返回的 level 是字符串 "1".."5"，不能按数字反序列化。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Allergy {
+    pub level: String,
+    /// 中文等级文案（极不易发 / 不易发 / 较易发 / 易发 / 极易发）
+    pub category: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl Allergy {
+    /// 展示文案：优先 category，缺失时按 level 兜底。
+    pub fn label(&self) -> String {
+        if !self.category.is_empty() {
+            return self.category.clone();
+        }
+        match self.level.as_str() {
+            "1" => "极不易发".to_string(),
+            "2" => "不易发".to_string(),
+            "3" => "较易发".to_string(),
+            "4" => "易发".to_string(),
+            "5" => "极易发".to_string(),
+            _ => "—".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WxData {
     pub city: String,
@@ -155,6 +183,9 @@ pub struct WxData {
     pub updated: String,
     /// 网络异常但沿用旧数据时的附加说明（默认空）
     pub stale: bool,
+    /// 花粉过敏指数（和风 type=7；无数据时 None，界面显示「—」）
+    #[serde(default)]
+    pub allergy: Option<Allergy>,
 }
 
 /// 当前天气展示聚合（对应 JS `curInfo`）。
@@ -192,6 +223,13 @@ impl WxData {
         } else {
             format!("更新于 {}", self.updated)
         }
+    }
+
+    /// 主面板黄历区的常驻指标行：「湿度 34% · 过敏 极不易发」。
+    /// 湿度必有；过敏指数无数据时显示「—」不崩溃。
+    pub fn wx_metas(&self) -> String {
+        let al = self.allergy.as_ref().map(|a| a.label()).unwrap_or_else(|| "—".to_string());
+        format!("湿度 {}% · 过敏 {}", js_round(self.current.humidity), al)
     }
 
     /// 温馨提示（对应 JS `wxTip`）。
@@ -250,7 +288,7 @@ impl WxData {
         let pop = d0.and_then(|d| d.pop);
         let sr = d0.map(|d| d.sunrise.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "—".into());
         let ss = d0.map(|d| d.sunset.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "—".into());
-        vec![
+        let mut out = vec![
             (&icons::FACT_TEMP, format!("{}° ~ {}°", cur.lo, cur.hi)),
             (
                 &icons::FACT_WIND,
@@ -260,7 +298,11 @@ impl WxData {
             (&icons::FACT_RAIN, format!("降水 {}", fmt_pct(pop))),
             (&icons::FACT_FEEL, format!("体感 {}°", js_round(c.apparent))),
             (&icons::FACT_SUN, format!("日出 {} · 日落 {}", sr, ss)),
-        ]
+        ];
+        if let Some(a) = &self.allergy {
+            out.push((&icons::FACT_HUMI, format!("过敏 {}", a.label())));
+        }
+        out
     }
 }
 
@@ -382,5 +424,6 @@ pub fn mock() -> WxData {
         hourly_start: 16,
         updated: "16:46".into(),
         stale: false,
+        allergy: Some(Allergy { level: "1".into(), category: "极不易发".into(), text: "花粉浓度低，不易引发过敏".into() }),
     }
 }

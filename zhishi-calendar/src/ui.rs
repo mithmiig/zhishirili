@@ -81,6 +81,25 @@ pub struct Cell {
     pub kind: SubKind,
     /// 休/班角标：Some(true)=休，Some(false)=班
     pub tag: Option<bool>,
+    /// 该日有未完成待办（左上角小圆点角标）
+    pub todo: bool,
+}
+
+/// 待办弹窗状态（date=Some 为「当天待办」编辑器；None 为总览页）。
+#[derive(Clone, Debug)]
+pub struct TodosModal {
+    pub date: Option<Date>,
+    /// 总览标签页：0=今日 1=本周 2=全部 3=已完成
+    pub tab: u8,
+    pub input: String,
+    pub focus: bool,
+    pub anim: crate::anim::OneShot,
+}
+
+/// 到点主动提醒弹窗（置顶面板）。
+#[derive(Clone, Debug)]
+pub struct Reminder {
+    pub id: u64,
 }
 
 pub struct Ui {
@@ -126,6 +145,22 @@ pub struct Ui {
     pub theme: u8,
     /// 布局偏好：0=自动 1=竖版 2=左右
     pub layout: u8,
+    /// 天气数据源：0=Open-Meteo 1=和风（与设置项/配置同步）
+    pub wx_provider: u8,
+    /// 和风凭据（仅本机；Ui 侧副本供设置页显示与编辑）
+    pub qw_host: String,
+    pub qw_key: String,
+    /// 托盘图标是否显示（凡日历默认隐藏）
+    pub tray_icon: bool,
+    /// 待办数据（视图侧副本；变更后宿主落盘）
+    pub todos: Vec<crate::todo::Todo>,
+    /// 待办弹窗 / 总览
+    pub todos_modal: Option<TodosModal>,
+    /// 到点提醒（待办 id）
+    pub reminder: Option<Reminder>,
+    pub reminder_anim: Option<crate::anim::OneShot>,
+    /// 双击判定：上次点击的日期格索引与时间戳
+    pub last_cell: Option<(usize, f64)>,
     /// 高度不足时的左右布局
     pub landscape: bool,
     /// 设置页内容可滚动的最大距离（绘制时更新，供滚轮事件限制范围）
@@ -179,6 +214,15 @@ impl Ui {
             update: UpdateUi::Idle,
             theme: 0,
             layout: 0,
+            wx_provider: 0,
+            qw_host: String::new(),
+            qw_key: String::new(),
+            tray_icon: false,
+            todos: Vec::new(),
+            todos_modal: None,
+            reminder: None,
+            reminder_anim: None,
+            last_cell: None,
             landscape: false,
             settings_max_scroll: std::cell::Cell::new(0.0),
             hot_off: std::cell::Cell::new((0.0, 0.0)),
@@ -256,6 +300,7 @@ impl Ui {
                 sub,
                 kind,
                 tag,
+                todo: self.todos.iter().any(|t| t.date == d && !t.done),
             });
         }
 
@@ -404,6 +449,204 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
             p.set_alpha(1.0);
         }
     }
+
+    // 待办弹窗 / 总览（z-index 最高，位于天气弹窗之上）
+    if let Some(tm) = &ui.todos_modal {
+        let anim_done = tm.anim.start.is_none();
+        let pe = if anim_done { 1.0 } else { tm.anim.eased(ui.now) };
+        p.set_alpha(pe);
+        p.fill_rect(s, 0.0, 0.0, pw, ph, rgba(10, 18, 30, 0.42));
+        p.set_alpha(1.0);
+        ui.add_hot(Hot::TodosMask, 0.0, 0.0, pw, ph);
+        draw_todos_modal(p, s, ui, pw, ph, tm);
+    }
+
+    // 到点提醒（置顶面板）
+    if let Some(rm) = &ui.reminder {
+        if let Some(t) = ui.todos.iter().find(|t| t.id == rm.id) {
+            let anim_done = ui.reminder_anim.as_ref().map_or(true, |a| a.start.is_none());
+            let pe = if anim_done { 1.0 } else { ui.reminder_anim.as_ref().unwrap().eased(ui.now) };
+            p.set_alpha(pe);
+            p.fill_rect(s, 0.0, 0.0, pw, ph, rgba(10, 18, 30, 0.42));
+            p.set_alpha(1.0);
+            ui.add_hot(Hot::RemindMask, 0.0, 0.0, pw, ph);
+            draw_reminder(p, s, ui, pw, ph, t);
+        }
+    }
+}
+
+/// 待办弹窗：当天编辑器（date=Some）或总览（date=None）。
+fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, tm: &TodosModal) {
+    let width = 320.0f32;
+    // 列表项：当天模式显示该日；总览按标签页过滤
+    let list: Vec<&crate::todo::Todo> = match tm.date {
+        Some(d) => ui.todos.iter().filter(|t| t.date == d).collect(),
+        None => {
+            let wk_end = ui.today.add_days(7);
+            ui.todos.iter().filter(|t| match tm.tab {
+                0 => t.date == ui.today && !t.done,
+                1 => t.date >= ui.today && t.date < wk_end && !t.done,
+                2 => !t.done,
+                _ => t.done,
+            }).collect()
+        }
+    };
+    let is_day = tm.date.is_some();
+    let rows = list.len().min(8);
+    let tabs_h = if is_day { 0.0 } else { 34.0 };
+    let input_h = if is_day { 46.0 } else { 0.0 };
+    let h = 48.0 + tabs_h + if list.is_empty() { 40.0 } else { rows as f32 * 30.0 + 6.0 } + input_h + 14.0;
+    let x = (pw - width) / 2.0;
+    let y = ((ph - h) / 2.0).max(10.0);
+
+    p.shadow_rrect(s, x, y, width, h, 12.0, 22.0, 10.0, pal().pop_shadow());
+    p.fill_rrect(s, x, y, width, h, 12.0, pal().surface);
+    p.inset_border(s, x, y, width, h, 12.0, pal().line(0.07), 1.0);
+    ui.add_hot(Hot::TodosDialog, x, y, width, h);
+
+    // 头部
+    let t_title = Ts::new(13.5, WEIGHT_SEMI, 0.0);
+    let title = match tm.date {
+        Some(d) => format!("{}月{}日 待办", d.m, d.d),
+        None => "待办总览".to_string(),
+    };
+    p.text(s, x + 16.0, y + 15.0, &title, &t_title, pal().text);
+    ui.add_hot(Hot::TodosClose, x + width - 34.0, y + 10.0, 24.0, 24.0);
+    let ch = ui.ham(Hot::TodosClose);
+    let t_close = Ts::new(12.0, WEIGHT_NORMAL, 0.0);
+    p.text(s, x + width - 30.0, y + 14.0, "✕", &t_close, mix(pal().text3, pal().text, ch));
+
+    let mut cy = y + 48.0;
+    // 总览标签页
+    if !is_day {
+        let t_tab = Ts::new(11.5, WEIGHT_SEMI, 0.0);
+        let names = ["今日", "本周", "全部", "已完成"];
+        let mut tx = x + 14.0;
+        for (i, name) in names.iter().enumerate() {
+            let tw = p.text_width(&t_tab, name) + 16.0;
+            ui.add_hot(Hot::TodosTab(i as u8), tx, cy, tw, 26.0);
+            let active = tm.tab == i as u8;
+            if active {
+                p.fill_rrect(s, tx, cy, tw, 26.0, 7.0, pal().accent_soft);
+            }
+            let th = p.text_height(&t_tab);
+            p.text(s, tx + 8.0, cy + (26.0 - th) / 2.0, name, &t_tab, if active { pal().accent_text } else { pal().text3 });
+            tx += tw + 6.0;
+        }
+        cy += tabs_h;
+    }
+
+    // 列表
+    let t_item = Ts::new(11.5, WEIGHT_NORMAL, 14.0);
+    let t_time = Ts::new(10.0, WEIGHT_NORMAL, 12.0).tab();
+    if list.is_empty() {
+        let t_empty = Ts::new(11.5, WEIGHT_NORMAL, 0.0);
+        p.text(s, x + 16.0, cy + 10.0, "暂无待办", &t_empty, pal().text3);
+        cy += 40.0;
+    } else {
+        for (i, t) in list.iter().enumerate().take(rows) {
+            let ry = cy + i as f32 * 30.0;
+            // 勾选框
+            ui.add_hot(Hot::TodosToggle(t.id), x + 14.0, ry + 5.0, 18.0, 18.0);
+            if t.done {
+                p.fill_rrect(s, x + 16.0, ry + 8.0, 12.0, 12.0, 3.0, pal().accent);
+                let t_chk = Ts::new(9.0, WEIGHT_BOLD, 0.0);
+                p.text(s, x + 17.6, ry + 8.4, "✓", &t_chk, WHITE);
+            } else {
+                p.stroke_rrect(s, x + 16.5, ry + 8.5, 11.0, 11.0, 3.0, pal().radio_off, 1.2);
+            }
+            // 日期（总览）/ 时刻 / 文本
+            let mut tx = x + 40.0;
+            if !is_day {
+                let t_date = Ts::new(10.0, WEIGHT_NORMAL, 12.0);
+                let ds = format!("{}月{}日", t.date.m, t.date.d);
+                p.text(s, tx, ry + 7.5, &ds, &t_date, pal().text3);
+                tx += p.text_width(&t_date, &ds) + 8.0;
+            }
+            if let Some((hh, mm)) = t.time {
+                p.text(s, tx, ry + 7.5, &format!("{hh:02}:{mm:02}"), &t_time, pal().accent_text);
+                tx += 38.0;
+            }
+            let color = if t.done { pal().text3 } else { pal().text };
+            p.text_trim(s, tx, ry + 6.5, x + width - 46.0 - tx, &t.text, &t_item, color);
+            // 删除
+            ui.add_hot(Hot::TodosDel(t.id), x + width - 32.0, ry + 5.0, 20.0, 18.0);
+            let dh = ui.ham(Hot::TodosDel(t.id));
+            p.text(s, x + width - 28.0, ry + 7.0, "✕", &t_time, mix(pal().text3, pal().rest, dh));
+        }
+        cy += rows as f32 * 30.0 + 6.0;
+        if list.len() > rows {
+            let t_more = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+            p.text(s, x + 16.0, cy - 4.0, &format!("… 共 {} 条", list.len()), &t_more, pal().text3);
+        }
+    }
+
+    // 输入行（仅当天模式）
+    if is_day {
+        let (bx, by, bw, bh) = (x + 14.0, cy + 4.0, width - 28.0 - 64.0, 32.0f32);
+        ui.add_hot(Hot::TodosInput, bx, by, bw, bh);
+        p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().panel_top);
+        if tm.focus {
+            p.stroke_rrect(s, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.5, pal().accent, 1.0);
+        } else {
+            p.inset_border(s, bx, by, bw, bh, 8.0, pal().line(0.10), 1.0);
+        }
+        let t_input = Ts::new(11.5, WEIGHT_NORMAL, 0.0);
+        let ih = p.text_height(&t_input);
+        let iy = by + (bh - ih) / 2.0;
+        if tm.input.is_empty() {
+            p.text_trim(s, bx + 10.0, iy, bw - 20.0, "如 9:30 买菜（时刻可省略）", &t_input, pal().placeholder);
+        } else {
+            p.text_trim(s, bx + 10.0, iy, bw - 20.0, &tm.input, &t_input, pal().text);
+        }
+        // 添加按钮
+        let (ax, aw) = (bx + bw + 8.0, 56.0f32);
+        ui.add_hot(Hot::TodosAddBtn, ax, by, aw, bh);
+        let ah = ui.ham(Hot::TodosAddBtn);
+        p.fill_rrect(s, ax, by, aw, bh, 8.0, mix(pal().accent, pal().accent_hover, ah));
+        let t_add = Ts::new(11.5, WEIGHT_SEMI, 0.0);
+        let aw2 = p.text_width(&t_add, "添加");
+        p.text(s, ax + (aw - aw2) / 2.0, by + (bh - ih) / 2.0, "添加", &t_add, WHITE);
+    }
+}
+
+/// 到点提醒面板：待办内容 + 完成 / 稍后10分钟。
+fn draw_reminder(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, t: &crate::todo::Todo) {
+    let width = 300.0f32;
+    let h = 150.0f32;
+    let x = (pw - width) / 2.0;
+    let y = ((ph - h) / 2.0).max(10.0);
+    p.shadow_rrect(s, x, y, width, h, 12.0, 22.0, 10.0, pal().pop_shadow());
+    p.fill_rrect(s, x, y, width, h, 12.0, pal().surface);
+    p.inset_border(s, x, y, width, h, 12.0, pal().accent_border_strong, 1.5);
+
+    let t_cap = Ts::new(11.0, WEIGHT_SEMI, 0.0);
+    p.text(s, x + 16.0, y + 14.0, "⏰ 待办提醒", &t_cap, pal().accent_text);
+    let t_body = Ts::new(13.0, WEIGHT_SEMI, 18.0);
+    p.text_trim(s, x + 16.0, y + 40.0, width - 32.0, &t.text, &t_body, pal().text);
+    let t_sub = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+    let sub = match t.time {
+        Some((hh, mm)) => format!("{}月{}日 {:02}:{:02}", t.date.m, t.date.d, hh, mm),
+        None => format!("{}月{}日", t.date.m, t.date.d),
+    };
+    p.text(s, x + 16.0, y + 64.0, &sub, &t_sub, pal().text3);
+
+    let (bw2, bh2) = (126.0f32, 32.0f32);
+    let by2 = y + h - bh2 - 14.0;
+    // 完成
+    ui.add_hot(Hot::RemindDone(t.id), x + 16.0, by2, bw2, bh2);
+    let d_h = ui.ham(Hot::RemindDone(t.id));
+    p.fill_rrect(s, x + 16.0, by2, bw2, bh2, 8.0, mix(pal().accent, pal().accent_hover, d_h));
+    let t_btn = Ts::new(11.5, WEIGHT_SEMI, 0.0);
+    let tw = p.text_width(&t_btn, "完成");
+    p.text(s, x + 16.0 + (bw2 - tw) / 2.0, by2 + 8.0, "完成", &t_btn, WHITE);
+    // 稍后
+    let sx2 = x + width - 16.0 - bw2;
+    ui.add_hot(Hot::RemindSnooze(t.id), sx2, by2, bw2, bh2);
+    let s_h = ui.ham(Hot::RemindSnooze(t.id));
+    p.fill_rrect(s, sx2, by2, bw2, bh2, 8.0, mix(pal().chip_soft, pal().chip_soft_hover, s_h));
+    let tw2 = p.text_width(&t_btn, "稍后 10 分钟");
+    p.text(s, sx2 + (bw2 - tw2) / 2.0, by2 + 8.0, "稍后 10 分钟", &t_btn, pal().text2);
 }
 
 pub fn picker_h(kind: PickerKind) -> f32 {
@@ -442,9 +685,31 @@ fn draw_titlebar(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32) {
     let cx = pw - 38.0;
 
     let name = Ts::new(13.0, WEIGHT_BOLD, 0.0).ls(0.6);
-    let nw = p.text(s, 18.0, 17.25, "知时日历", &name, pal().text);
+    let nw = p.text(s, 18.0, 17.25, "凡日历", &name, pal().text);
     let ver = Ts::new(10.5, WEIGHT_NORMAL, 0.0).ls(0.2);
     p.text(s, 18.0 + nw + 6.0, 19.25, concat!("v", env!("CARGO_PKG_VERSION")), &ver, pal().text3);
+
+    // 待办总览入口（齿轮左侧文字按钮）
+    {
+        let t_tb = Ts::new(11.5, WEIGHT_SEMI, 0.0);
+        let label = "待办";
+        let tw = p.text_width(&t_tb, label);
+        let bw = tw + 14.0;
+        let bx = gx - 8.0 - bw;
+        let undone = ui.todos.iter().filter(|t| !t.done && t.date <= ui.today).count();
+        ui.add_hot(Hot::TodosBtn, bx, 13.0, bw, 24.0);
+        let th = ui.ham(Hot::TodosBtn);
+        if th > 0.001 {
+            p.fill_rrect(s, bx, 13.0, bw, 24.0, 7.0, pal().hover(0.05 * th));
+        }
+        let thh = p.text_height(&t_tb);
+        p.text(s, bx + 7.0, 13.0 + (24.0 - thh) / 2.0, label, &t_tb, mix(pal().text2, pal().accent_text, th));
+        // 逾期未完成数量红点提示
+        if undone > 0 {
+            let dot = Ts::new(9.0, WEIGHT_BOLD, 0.0);
+            p.text(s, bx + bw - 4.0, 12.0, &format!("{}", undone.min(99)), &dot, pal().rest);
+        }
+    }
 
     // 设置（齿轮 16×16）
     ui.add_hot(Hot::SettingsBtn, gx, 11.0, 32.0, 28.0);
@@ -689,6 +954,15 @@ fn draw_calendar(p: &Painter, s: &DrawingSession, ui: &Ui) {
             }
             p.text_right(s, x + cw - 3.0, y + 4.0, if rest { "休" } else { "班" }, &t_tag, color);
         }
+
+        // 待办角标：左上小圆点（右上留给休/班）
+        if cell.todo {
+            let mut c = if cell.today { WHITE } else { pal().accent };
+            if cell.out {
+                c = ColorF::new(c.r, c.g, c.b, c.a * 0.55);
+            }
+            p.fill_ellipse(s, x + 6.5, y + 8.0, 2.6, 2.6, c);
+        }
     }
 }
 
@@ -783,8 +1057,18 @@ fn almanac_metrics(p: &Painter, ui: &Ui, top: f32) -> AlmanacMetrics {
     let line2_y = line1_y + line1_h + 6.0;
     let line2_h = (1.0 + key_h).max(ji_h);
     let metas_y = line2_y + line2_h + 8.0;
-    let metas_h = 1.0 + 7.0 + 3.0 * 15.95 + 2.0 * 3.0;
-    let card_h = (metas_y + metas_h + 9.0) - top;
+    // 元信息行数：天气就绪时多一行常驻「湿度 · 过敏」
+    let meta_rows = 3.0f32 + if matches!(ui.wx, WxView::Ok(_)) { 1.0 } else { 0.0 };
+    let metas_h = 1.0 + 7.0 + meta_rows * 15.95 + (meta_rows - 1.0) * 3.0;
+    // 选中日期的待办区（主入口：单击选中即展示）
+    let sel_cnt = ui.todos.iter().filter(|t| t.date == ui.selected).count();
+    let todos_h = if sel_cnt == 0 {
+        0.0
+    } else {
+        let rows = sel_cnt.min(6) + 1; // +「＋ 添加待办」行
+        1.0 + 7.0 + rows as f32 * 21.0 + 6.0
+    };
+    let card_h = (metas_y + metas_h + 10.0 + todos_h) - top;
 
     AlmanacMetrics {
         left,
@@ -928,12 +1212,68 @@ fn draw_almanac_inner(p: &Painter, s: &DrawingSession, ui: &Ui) {
         p.fill_rect(s, dx, metas_y, w, 1.0, pal().line(0.10));
         dx += 5.0;
     }
-    // 三行元信息
+    // 三行元信息（天气就绪时首行为常驻「湿度 · 过敏」指标）
     let metas_text_y = metas_y + 8.0;
-    let metas = [&ui.al.meta1, &ui.al.meta2, &ui.al.meta3];
-    for (i, meta) in metas.iter().enumerate() {
+    let mut metas: Vec<(&str, bool)> = Vec::new();
+    let wx_meta;
+    if let WxView::Ok(w) = &ui.wx {
+        wx_meta = w.wx_metas();
+        metas.push((wx_meta.as_str(), true));
+    }
+    metas.push((ui.al.meta1.as_str(), false));
+    metas.push((ui.al.meta2.as_str(), false));
+    metas.push((ui.al.meta3.as_str(), false));
+    for (i, (meta, is_wx)) in metas.iter().enumerate() {
         let y = metas_text_y + i as f32 * (15.95 + 3.0);
-        p.text_trim(s, left, y, right - left, meta, &t_meta, pal().text3);
+        let color = if *is_wx { pal().text2 } else { pal().text3 };
+        p.text_trim(s, left, y, right - left, meta, &t_meta, color);
+    }
+
+    // 选中日期的待办列表（主入口）
+    let sel_todos: Vec<&crate::todo::Todo> = ui.todos.iter().filter(|t| t.date == ui.selected).collect();
+    if !sel_todos.is_empty() {
+        let sep_y = metas_text_y + metas.len() as f32 * (15.95 + 3.0) - 3.0 + 7.0;
+        let mut dx = left;
+        while dx < right {
+            let w = 3.0f32.min(right - dx);
+            p.fill_rect(s, dx, sep_y, w, 1.0, pal().line(0.10));
+            dx += 5.0;
+        }
+        let t_todo = Ts::new(11.0, WEIGHT_NORMAL, 14.0);
+        let t_time = Ts::new(10.0, WEIGHT_NORMAL, 12.0).tab();
+        let row_y0 = sep_y + 7.0;
+        let shown = sel_todos.len().min(6);
+        for (i, t) in sel_todos.iter().enumerate().take(shown) {
+            let y = row_y0 + i as f32 * 21.0;
+            // 勾选框
+            let bx = left;
+            let by = y + 2.5;
+            ui.add_hot(Hot::AlTodoToggle(t.id), bx, y, 16.0, 16.0);
+            if t.done {
+                p.fill_rrect(s, bx, by, 11.0, 11.0, 3.0, pal().accent);
+                let t_chk = Ts::new(8.5, WEIGHT_BOLD, 0.0);
+                p.text(s, bx + 1.8, by + 0.6, "✓", &t_chk, WHITE);
+            } else {
+                p.stroke_rrect(s, bx + 0.5, by + 0.5, 10.0, 10.0, 3.0, pal().radio_off, 1.2);
+            }
+            // 时刻 + 文本
+            let tx = bx + 18.0;
+            let tw = p.text_width(&t_time, "99:99 ");
+            if let Some((h, m)) = t.time {
+                p.text(s, tx, y + 1.5, &format!("{h:02}:{m:02}"), &t_time, pal().accent_text);
+            }
+            let text_color = if t.done { pal().text3 } else { pal().text2 };
+            p.text_trim(s, tx + tw, y + 0.5, right - tx - tw - 20.0, &t.text, &t_todo, text_color);
+            // 删除
+            ui.add_hot(Hot::AlTodoDel(t.id), right - 16.0, y, 16.0, 16.0);
+            let dh = ui.ham(Hot::AlTodoDel(t.id));
+            p.text(s, right - 13.0, y + 0.5, "✕", &t_time, mix(pal().text3, pal().rest, dh));
+        }
+        // ＋ 添加待办（打开当天编辑弹窗）
+        let ay = row_y0 + shown as f32 * 21.0;
+        ui.add_hot(Hot::AlTodoAdd, left, ay, 90.0, 18.0);
+        let ah = ui.ham(Hot::AlTodoAdd);
+        p.text(s, left, ay + 2.0, "＋ 添加待办", &t_todo, mix(pal().accent_text, pal().accent, ah));
     }
     let _ = Vector2::new(0.0, 0.0);
 }

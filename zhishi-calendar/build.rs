@@ -4,11 +4,11 @@ fn main() {
         res.set_icon("assets/icon.ico")
             .set_manifest(include_str!("assets/app.manifest"))
             .set_language(0x0804)
-            .set("ProductName", "知时日历")
-            .set("FileDescription", "知时日历 · 轻量 Windows 桌面日历")
+            .set("ProductName", "凡日历")
+            .set("FileDescription", "凡日历 · 轻量 Windows 桌面日历")
             .set("InternalName", "zhishi-calendar")
             .set("OriginalFilename", "zhishi-calendar.exe")
-            .set("CompanyName", "Mad-hu")
+            .set("CompanyName", "mithmiig")
             .set("LegalCopyright", "Copyright (c) 2026 Mad-hu. MIT License.");
         res.compile().expect("编译 Windows 资源失败");
     }

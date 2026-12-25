@@ -42,6 +42,7 @@ unsafe extern "system" {
         index: *mut u32,
     ) -> i32;
     fn WinHttpSetTimeouts(session: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
+    fn WinHttpSetOption(option: *mut c_void, id: u32, buffer: *mut c_void, len: u32) -> i32;
     fn WinHttpCloseHandle(handle: *mut c_void) -> i32;
 }
 
@@ -57,6 +58,10 @@ const WINHTTP_QUERY_LOCATION: u32 = 33;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
 const MAX_REDIRECTS: usize = 6;
+/// 请求级自动解压（Win8.1+）；和风常无视 Accept-Encoding 强制返回 gzip。
+const WINHTTP_OPTION_DECOMPRESSION: u32 = 118;
+const WINHTTP_DECOMPRESSION_FLAG_GZIP: u32 = 0x0000_0001;
+const WINHTTP_DECOMPRESSION_FLAG_DEFLATE: u32 = 0x0000_0002;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -69,7 +74,7 @@ fn agent() -> Vec<u16> {
 /// 兼容旧调用：直接给 host + path 的 HTTPS GET，错误串保持天气模块的中文提示。
 pub fn get_https(host: &str, path: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
     let url = format!("https://{host}{path}");
-    match get_raw(&url, timeout_ms, 4 * 1024 * 1024, "ZhishiCalendar/1.0", 0) {
+    match get_raw(&url, timeout_ms, 4 * 1024 * 1024, "ZhishiCalendar/1.0", 0, &[]) {
         Ok(v) => Ok(v),
         Err(e) => {
             if e == "timeout" {
@@ -85,7 +90,12 @@ pub fn get_https(host: &str, path: &str, timeout_ms: i32) -> Result<Vec<u8>, Str
 
 /// 通用 HTTPS GET（跟随重定向），错误串为简短中文或 "HTTP <code>"。
 pub fn get_url(url: &str, timeout_ms: i32, max_bytes: usize) -> Result<Vec<u8>, String> {
-    match get_raw(url, timeout_ms, max_bytes, &String::from_utf16_lossy(&agent()[..agent().len() - 1]), 0) {
+    get_url_with(url, timeout_ms, max_bytes, &[])
+}
+
+/// 带自定义请求头的 HTTPS GET（和风需要 X-QW-Api-Key）。自动解压 gzip/deflate 响应。
+pub fn get_url_with(url: &str, timeout_ms: i32, max_bytes: usize, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    match get_raw(url, timeout_ms, max_bytes, &String::from_utf16_lossy(&agent()[..agent().len() - 1]), 0, headers) {
         Ok(v) => Ok(v),
         Err(e) => {
             if e == "timeout" {
@@ -103,7 +113,7 @@ pub fn get_url(url: &str, timeout_ms: i32, max_bytes: usize) -> Result<Vec<u8>, 
     }
 }
 
-fn get_raw(url: &str, timeout_ms: i32, max_bytes: usize, user_agent: &str, depth: usize) -> Result<Vec<u8>, String> {
+fn get_raw(url: &str, timeout_ms: i32, max_bytes: usize, user_agent: &str, depth: usize, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     if depth > MAX_REDIRECTS {
         return Err("redirect".into());
     }
@@ -121,7 +131,7 @@ fn get_raw(url: &str, timeout_ms: i32, max_bytes: usize, user_agent: &str, depth
         if session.is_null() {
             return Err("net".into());
         }
-        let r = get_inner(session, host, path, timeout_ms, max_bytes, depth);
+        let r = get_inner(session, host, path, timeout_ms, max_bytes, depth, headers);
         WinHttpCloseHandle(session);
         r
     }
@@ -134,6 +144,7 @@ unsafe fn get_inner(
     timeout_ms: i32,
     max_bytes: usize,
     depth: usize,
+    headers: &[(&str, &str)],
 ) -> Result<Vec<u8>, String> {
     unsafe {
         WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
@@ -158,7 +169,24 @@ unsafe fn get_inner(
                 return Err("net".into());
             }
             let res = (|| -> Result<Vec<u8>, String> {
-                if WinHttpSendRequest(request, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
+                // 自动解压 gzip/deflate（失败不致命：部分旧系统不支持该选项时按原始响应处理）
+                let mut dec: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+                WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &mut dec as *mut u32 as *mut c_void, 4);
+                // 自定义请求头（"Name: value\r\n" 串联）
+                let hdrs: Vec<u16> = if headers.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut s = String::new();
+                    for (k, v) in headers {
+                        s.push_str(k);
+                        s.push_str(": ");
+                        s.push_str(v);
+                        s.push_str("\r\n");
+                    }
+                    s.encode_utf16().chain(std::iter::once(0)).collect()
+                };
+                let (hp, hl) = if hdrs.is_empty() { (std::ptr::null(), 0u32) } else { (hdrs.as_ptr(), 0) };
+                if WinHttpSendRequest(request, hp, hl, std::ptr::null_mut(), 0, 0, 0) == 0 {
                     return Err(send_err());
                 }
                 if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
@@ -180,9 +208,9 @@ unsafe fn get_inner(
                         return Err(format!("HTTP {status}"));
                     }
                     if loc.starts_with('/') {
-                        return get_raw(&format!("https://{host}{loc}"), timeout_ms, max_bytes, "ZhishiCalendar", depth + 1);
+                        return get_raw(&format!("https://{host}{loc}"), timeout_ms, max_bytes, "ZhishiCalendar", depth + 1, headers);
                     }
-                    return get_raw(&loc, timeout_ms, max_bytes, "ZhishiCalendar", depth + 1);
+                    return get_raw(&loc, timeout_ms, max_bytes, "ZhishiCalendar", depth + 1, headers);
                 }
                 if status != 200 {
                     return Err(format!("HTTP {status}"));

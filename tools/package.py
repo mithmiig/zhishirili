@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""知时日历发布打包脚本：构建 → 暂存 → zip → Inno Setup → 校验清单。
+"""凡日历发布打包脚本：构建 → 暂存 → zip → Inno Setup → 校验清单。
+（基于知时日历 Mad-hu/zhishi-calendar 改造，MIT 协议）
 
 用法（仓库根目录或任意目录）：
     python tools/package.py                 # 完整打包
@@ -36,7 +37,7 @@ for _s in (sys.stdout, sys.stderr):
 DIST = ROOT / "dist"
 STAGE_ROOT = DIST / "stage"
 STAGE = STAGE_ROOT / "ZhishiCalendar"
-REPO_URL = "https://github.com/Mad-hu/zhishi-calendar"
+REPO_URL = "https://github.com/mithmiig/zhishirili"
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -96,7 +97,7 @@ def main() -> None:
     args = ap.parse_args()
 
     version = args.version or cargo_version()
-    print(f"== 知时日历 {version} 打包 ==")
+    print(f"== 凡日历 {version} 打包 ==")
 
     if not args.skip_build:
         run(["cargo", "build", "--release", "--locked"], ROOT / "zhishi-clock")

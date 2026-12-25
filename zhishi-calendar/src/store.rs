@@ -24,6 +24,23 @@ pub struct SavedConfig {
     /// 布局："auto"（默认，可用高度不足时切左右）| "portrait" | "landscape"
     #[serde(default = "default_layout")]
     pub layout: String,
+    /// 天气数据源："openmeteo"（默认）| "qweather"
+    #[serde(default = "default_wx_provider")]
+    pub wx_provider: String,
+    /// 和风账号专属 API Host（形如 xxx.qweatherapi.com，不含 https://）。
+    /// 凭据只存本机 config.json，绝不写入源码或提交到仓库。
+    #[serde(default)]
+    pub qw_host: String,
+    /// 和风 API Key（同上，仅本地保存）
+    #[serde(default)]
+    pub qw_key: String,
+    /// 是否显示托盘图标（凡日历默认隐藏；任务栏时钟右键菜单可完成全部操作）
+    #[serde(default)]
+    pub tray_icon: bool,
+}
+
+fn default_wx_provider() -> String {
+    "openmeteo".into()
 }
 
 fn default_mode() -> String {
@@ -64,6 +81,10 @@ impl Default for SavedConfig {
             auto_start: None,
             theme: default_theme(),
             layout: default_layout(),
+            wx_provider: default_wx_provider(),
+            qw_host: String::new(),
+            qw_key: String::new(),
+            tray_icon: false,
         }
     }
 }

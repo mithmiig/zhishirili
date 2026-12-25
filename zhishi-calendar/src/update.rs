@@ -1,7 +1,7 @@
 //! 应用内自动更新：检查 GitHub Release → 后台下载并校验 → 关于页「立即更新」→ 助手进程替换并重启。
 //!
 //! 更新清单 update.json 作为 Release 附件发布：
-//!   https://github.com/Mad-hu/zhishi-calendar/releases/latest/download/update.json
+//!   https://github.com/mithmiig/zhishirili/releases/latest/download/update.json
 //! 失败时回退 gh-proxy 镜像与 GitHub API。下载的 zip 使用清单中的 SHA-256 校验。
 
 use std::ffi::c_void;
@@ -16,7 +16,9 @@ use crate::net;
 use crate::store;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const REPO: &str = "Mad-hu/zhishi-calendar";
+// 凡日历：更新源指向自己的 fork（fork 未发布 Release 时检查会安全失败）；
+// 启动时的自动检查已在 main.rs 中关闭，仅保留「设置 → 关于」里的手动入口。
+const REPO: &str = "mithmiig/zhishirili";
 const TAG_PREFIX: &str = "https://github.com";
 const PROXY_PREFIX: &str = "https://gh-proxy.com/";
 
@@ -336,7 +338,7 @@ fn run_helper(zip: &Path, target: &Path, pid: u32) -> i32 {
             match cmd.spawn() {
                 Ok(_) => 0,
                 Err(e) => {
-                    msg_box(&format!("新版本已替换，但启动失败：{e}\n请手动运行 {exe_name}。"), "知时日历更新", 0x10);
+                    msg_box(&format!("新版本已替换，但启动失败：{e}\n请手动运行 {exe_name}。"), "凡日历更新", 0x10);
                     1
                 }
             }
@@ -344,7 +346,7 @@ fn run_helper(zip: &Path, target: &Path, pid: u32) -> i32 {
         Err(e) => {
             msg_box(
                 &format!("更新未能完成：{e}\n\n应用将重新启动旧版本，你的设置与数据不受影响。"),
-                "知时日历更新",
+                "凡日历更新",
                 0x10,
             );
             // 尽量把旧版本拉起来

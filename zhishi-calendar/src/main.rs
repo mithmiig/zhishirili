@@ -245,6 +245,7 @@ const BN_CLICKED: u32 = 0;
 const WM_APP_EDIT_CLOSE: u32 = 0x8010;
 
 static EDIT_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static EDIT_SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static EDIT_ORIG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static EDIT_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static EDIT_FONT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -295,6 +296,7 @@ unsafe fn show_overlay_edit(parent: *mut c_void, kind: u8, rect: (f32, f32, f32,
     }
     let eh = e as *mut c_void;
     EDIT_KIND.store(kind, Ordering::Relaxed);
+    EDIT_SHOWN.store(1, Ordering::Relaxed);
     let t = wide16(text);
     SetWindowTextW(eh, t.as_ptr());
     SetWindowPos(eh, std::ptr::null_mut(), x, y, w, h, 0x0040 /*SWP_SHOWWINDOW*/);
@@ -304,6 +306,7 @@ unsafe fn show_overlay_edit(parent: *mut c_void, kind: u8, rect: (f32, f32, f32,
 fn hide_overlay_edit() {
     let e = EDIT_HWND.load(Ordering::Relaxed);
     if e != 0 {
+        EDIT_SHOWN.store(0, Ordering::Relaxed);
         unsafe { ShowWindow(e as *mut c_void, SW_HIDE_CONST) };
     }
 }
@@ -1205,6 +1208,15 @@ impl App {
         self.last_hide = Some(Instant::now());
         self.ui.pointer_leave();
         self.ui.hover = None;
+        // 收起即重置浮层状态：下次打开回到初始界面（不残留待办弹窗/提醒/设置页）
+        self.ui.todos_modal = None;
+        self.ui.reminder = None;
+        self.ui.reminder_anim = None;
+        self.ui.settings = None;
+        self.ui.picker = None;
+        self.ui.caret.set(None);
+        self.ui.edit_req.take();
+        self.ui.last_cell = None;
     }
 
     fn flush_acts(&mut self) {
@@ -2412,7 +2424,9 @@ fn run() -> windows_canvas::Result<()> {
             zhishi_calendar::ui::draw(&painter, &s, &a.ui);
             drop(s);
             let _ = chain.present()?;
-            // 同步 GDI 光标位置：输入法候选窗按光标位置弹出（面板为 DPI 缩放坐标 → 物理像素）
+            // 同步 GDI 光标位置：仅在系统编辑框未显示时接管（否则会与编辑框自身的光标打架，
+            // 导致输入法候选窗在空输入时跑到左上角）
+            if EDIT_SHOWN.load(Ordering::Relaxed) == 0 {
             unsafe {
                 match a.ui.caret.get() {
                     Some((cx, cy)) => {
@@ -2427,6 +2441,7 @@ fn run() -> windows_canvas::Result<()> {
                         HideCaret(a.hwnd);
                     }
                 }
+            }
             }
         }
 

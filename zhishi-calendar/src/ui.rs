@@ -507,8 +507,14 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
     let is_day = tm.date.is_some();
     let rows = list.len().min(8);
     let tabs_h = if is_day { 0.0 } else { 34.0 };
-    let input_h = if is_day { 46.0 + 34.0 } else { 0.0 }; // 输入行 + 提醒时刻选择行
-    let h = 48.0 + tabs_h + if list.is_empty() { 40.0 } else { rows as f32 * 30.0 + 6.0 } + input_h + 14.0;
+    let input_h = if is_day { 46.0 + 34.0 } else { 0.0 }; // 输入行 + 提醒时刻行
+    // 下拉展开时把弹窗加高，网格画在弹窗内部（不再溢出面板）
+    let picker_h = match tm.picker {
+        Some(0) => 4.0 * 30.0 + 8.0 + 10.0,
+        Some(_) => 6.0 * 24.0 + 8.0 + 10.0,
+        None => 0.0,
+    };
+    let h = 48.0 + tabs_h + if list.is_empty() { 40.0 } else { rows as f32 * 30.0 + 6.0 } + input_h + picker_h + 14.0;
     let x = (pw - width) / 2.0;
     let y = ((ph - h) / 2.0).max(10.0);
 
@@ -667,23 +673,15 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
             let cw2 = p.text_width(&t_cl, cl);
             p.text(s, x + 44.0 + 164.0 + (56.0 - cw2) / 2.0, ry + (26.0 - p.text_height(&t_cl)) / 2.0, cl, &t_cl, pal().text2);
         }
-        // 下拉面板：0-23 时 / 0-59 分 数字网格，点击选择；整体钳制在面板范围内
+        // 下拉面板：0-23 时 / 0-59 分 数字网格，画在加高后的弹窗内部
         if let Some(kind) = tm.picker {
             let count = if kind == 0 { 24 } else { 60 };
             let cols = if kind == 0 { 6u32 } else { 10u32 };
-            let rows = (count as f32 / cols as f32).ceil() as u32;
             let cell = if kind == 0 { 30.0f32 } else { 24.0f32 };
             let px = x + 44.0;
             let pw2 = cols as f32 * cell + 8.0;
-            let ph2 = rows as f32 * cell + 8.0;
-            // 优先向下展开，超出面板底部则向上翻，最后钳进面板范围
-            let mut py = ry + 30.0;
-            if py + ph2 > ph - 8.0 {
-                py = (ry - ph2 - 4.0).max(88.0);
-            }
-            if py + ph2 > ph - 8.0 {
-                py = (ph - 8.0 - ph2).max(88.0);
-            }
+            let ph2 = (count as f32 / cols as f32).ceil() * cell + 8.0;
+            let py = ry + 30.0;
             p.shadow_rrect(s, px, py, pw2, ph2, 8.0, 12.0, 6.0, pal().pop_shadow());
             p.fill_rrect(s, px, py, pw2, ph2, 8.0, pal().surface);
             p.inset_border(s, px, py, pw2, ph2, 8.0, pal().line(0.10), 1.0);

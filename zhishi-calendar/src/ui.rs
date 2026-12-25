@@ -95,10 +95,8 @@ pub struct TodosModal {
     pub focus: bool,
     /// 时间选择器暂存的提醒时刻（None=不定时）
     pub pending: Option<(u8, u8)>,
-    /// 正在直接输入时刻（点击时刻胶囊进入）
-    pub time_focus: bool,
-    /// 时刻输入缓冲（如 "9:30"），回车/失焦时解析进 pending
-    pub time_buf: String,
+    /// 当前展开的下拉列表：None=无 0=时 1=分
+    pub picker: Option<u8>,
     pub anim: crate::anim::OneShot,
 }
 
@@ -629,51 +627,74 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
         let aw2 = p.text_width(&t_add, "添加");
         p.text(s, ax + (aw - aw2) / 2.0, by + (bh - ih) / 2.0, "添加", &t_add, WHITE);
 
-        // 提醒时刻选择行：胶囊可点击直接输入任意时刻，旁边步进按钮微调
+        // 提醒时刻：时 / 分 两个下拉框
         let ry = by + bh + 6.0;
         let t_lab = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
         p.text(s, x + 14.0, ry + 8.5, "提醒", &t_lab, pal().text3);
-        let (cx0, cw0) = (x + 44.0, 64.0f32);
-        ui.add_hot(Hot::TodosTimeChip, cx0, ry, cw0, 26.0);
-        let chip_h = ui.ham(Hot::TodosTimeChip);
-        let time_txt = if tm.time_focus {
-            if tm.time_buf.is_empty() { "输入时刻".to_string() } else { tm.time_buf.clone() }
-        } else {
-            match tm.pending {
-                Some((hh, mm)) => format!("{hh:02}:{mm:02}"),
-                None => "不定时".to_string(),
-            }
-        };
         let t_time = Ts::new(11.5, WEIGHT_SEMI, 0.0).tab();
-        let tw = p.text_width(&t_time, &time_txt);
-        p.fill_rrect(s, cx0, ry, cw0, 26.0, 7.0, mix(pal().accent_soft, pal().accent_border_strong, chip_h * 0.4));
-        if tm.time_focus {
-            p.stroke_rrect(s, cx0 + 0.5, ry + 0.5, cw0 - 1.0, 25.0, 6.5, pal().accent, 1.2);
-        }
         let ch0 = p.text_height(&t_time);
-        p.text(s, cx0 + (cw0 - tw) / 2.0, ry + (26.0 - ch0) / 2.0, &time_txt, &t_time, if tm.time_focus || tm.pending.is_some() { pal().accent_text } else { pal().text3 });
-        if tm.time_focus {
-            ui.caret.set(Some((cx0 + (cw0 - tw) / 2.0 + tw + 2.0, ry + 5.0)));
-        }
-        // 步进按钮
-        let steps: [(i8, &str); 4] = [(-60, "-1时"), (-10, "-10"), (10, "+10"), (60, "+1时")];
-        let mut sx = cx0 + cw0 + 8.0;
-        for (d, label) in steps {
-            let sw = 44.0f32;
-            ui.add_hot(Hot::TodoTime(d), sx, ry, sw, 26.0);
-            let hv = ui.ham(Hot::TodoTime(d));
-            p.fill_rrect(s, sx, ry, sw, 26.0, 7.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
-            let t_step = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
-            let lw = p.text_width(&t_step, label);
-            let lh0 = p.text_height(&t_step);
-            p.text(s, sx + (sw - lw) / 2.0, ry + (26.0 - lh0) / 2.0, label, &t_step, pal().text2);
-            sx += sw + 5.0;
-        }
-        // 清除定时
-        if tm.pending.is_some() && !tm.time_focus {
-            ui.add_hot(Hot::TodoTimeClear, sx, ry, 24.0, 26.0);
+        let draw_combo = |label: &str, val: Option<u8>, suffix: &str, hot: Hot, bx0: f32| {
+            ui.add_hot(hot, bx0, ry, 70.0, 26.0);
+            let hv = ui.ham(hot);
+            let open = matches!(tm.picker, Some(_));
+            p.fill_rrect(s, bx0, ry, 70.0, 26.0, 7.0, mix(pal().accent_soft, pal().chip_soft, if val.is_some() { 0.0 } else { 1.0 }));
+            if hv > 0.001 {
+                p.inset_border(s, bx0, ry, 70.0, 26.0, 7.0, pal().accent_border_strong, hv);
+            }
+            let txt = match val {
+                Some(v) => format!("{v:02}{suffix}"),
+                None => format!("{label} ▾"),
+            };
+            let tw = p.text_width(&t_time, &txt);
+            p.text(s, bx0 + (70.0 - tw) / 2.0, ry + (26.0 - ch0) / 2.0, &txt, &t_time, if val.is_some() { pal().accent_text } else { pal().text3 });
+            let _ = open;
+        };
+        draw_combo("时", tm.pending.map(|p| p.0), "时", Hot::TodoHourBtn, x + 44.0);
+        draw_combo("分", tm.pending.map(|p| p.1), "分", Hot::TodoMinBtn, x + 44.0 + 78.0);
+        if tm.pending.is_some() {
+            ui.add_hot(Hot::TodoTimeClear, x + 44.0 + 164.0, ry, 56.0, 26.0);
             let hv = ui.ham(Hot::TodoTimeClear);
-            p.text(s, sx + 4.0, ry + 5.0, "✕", &Ts::new(11.0, WEIGHT_NORMAL, 0.0), mix(pal().text3, pal().rest, hv));
+            p.fill_rrect(s, x + 44.0 + 164.0, ry, 56.0, 26.0, 7.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
+            let t_cl = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+            let cl = "清除";
+            let cw2 = p.text_width(&t_cl, cl);
+            p.text(s, x + 44.0 + 164.0 + (56.0 - cw2) / 2.0, ry + (26.0 - p.text_height(&t_cl)) / 2.0, cl, &t_cl, pal().text2);
+        }
+        // 下拉面板：0-23 时 / 0-59 分 数字网格，点击选择
+        if let Some(kind) = tm.picker {
+            let count = if kind == 0 { 24 } else { 60 };
+            let cols = 6u32;
+            let rows = (count as f32 / cols as f32).ceil() as u32;
+            let cell = 30.0f32;
+            let px = x + 44.0;
+            let py = ry + 30.0;
+            let pw2 = cols as f32 * cell + 8.0;
+            let ph2 = rows as f32 * cell + 8.0;
+            // 超出弹窗底部时向上翻
+            let py = if py + ph2 > y + h + 140.0 { (ry - ph2 - 4.0).max(y + 40.0) } else { py };
+            p.shadow_rrect(s, px, py, pw2, ph2, 8.0, 12.0, 6.0, pal().pop_shadow());
+            p.fill_rrect(s, px, py, pw2, ph2, 8.0, pal().surface);
+            p.inset_border(s, px, py, pw2, ph2, 8.0, pal().line(0.10), 1.0);
+            let t_num = Ts::new(11.0, WEIGHT_NORMAL, 0.0).tab();
+            let cur = tm.pending.map(|p| if kind == 0 { p.0 } else { p.1 });
+            for i in 0..count as u32 {
+                let gx = px + 4.0 + (i % cols) as f32 * cell;
+                let gy = py + 4.0 + (i / cols) as f32 * cell;
+                let hot = if kind == 0 { Hot::TodoPickH(i as u8) } else { Hot::TodoPickM(i as u8) };
+                ui.add_hot(hot, gx, gy, cell, cell);
+                let sel = cur == Some(i as u8);
+                if sel {
+                    p.fill_rrect(s, gx + 2.0, gy + 2.0, cell - 4.0, cell - 4.0, 6.0, pal().accent_soft);
+                }
+                let nh = ui.ham(hot);
+                if nh > 0.001 && !sel {
+                    p.fill_rrect(s, gx + 2.0, gy + 2.0, cell - 4.0, cell - 4.0, 6.0, pal().hover(0.06 * nh));
+                }
+                let ntxt = format!("{i:02}");
+                let nw2 = p.text_width(&t_num, &ntxt);
+                let nh2 = p.text_height(&t_num);
+                p.text(s, gx + (cell - nw2) / 2.0, gy + (cell - nh2) / 2.0, &ntxt, &t_num, if sel { pal().accent_text } else { pal().text2 });
+            }
         }
     }
 }

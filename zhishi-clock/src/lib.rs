@@ -838,10 +838,10 @@ unsafe fn paint_clock(hwnd: Hwnd) {
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
 
-    // 字号自适应：以窗口高度为基准，宽度放不下时逐级缩小
+    // 字号自适应：以窗口高度为基准尽量放大（两行 + 行距需装进任务栏高度），宽度放不下时逐级缩小
     let pad = (w / 16).max(2);
     let max_w = w - pad * 2;
-    let mut fpx = ((h as f32) * 0.30).round() as i32;
+    let mut fpx = ((h as f32) * 0.34).floor() as i32;
     if fpx < 8 {
         fpx = 8;
     }
@@ -885,7 +885,7 @@ unsafe fn paint_clock(hwnd: Hwnd) {
     if !font.is_null() {
         SetBkMode(hdc, 1 /*TRANSPARENT*/);
         SetTextColor(hdc, 0x00FF_FFFF);
-        let lh = ((fpx as f32) * 1.42).round() as i32;
+        let lh = ((fpx as f32) * 1.30).round() as i32;
         let total = lh * 2;
         let top = (h - total) / 2;
         // 目标效果图为左对齐排版

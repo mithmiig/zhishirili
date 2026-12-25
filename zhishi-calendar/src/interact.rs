@@ -76,10 +76,12 @@ pub enum Hot {
     TodosDel(u64),
     TodosInput,
     TodosAddBtn,
-    /// 提醒时刻步进（分钟数：-60/-10/+10/+60）、清除、点击胶囊直接输入
-    TodoTime(i8),
+    /// 提醒时刻下拉：时/分按钮、选项、清除
+    TodoHourBtn,
+    TodoMinBtn,
+    TodoPickH(u8),
+    TodoPickM(u8),
     TodoTimeClear,
-    TodosTimeChip,
     /// 黄历区当天待办：勾选 / 删除 / 添加
     AlTodoToggle(u64),
     AlTodoDel(u64),
@@ -449,42 +451,47 @@ impl Ui {
                 self.rebuild();
             }
             Hot::TodosInput => {
-                if self.todos_modal.as_ref().map_or(false, |tm| tm.time_focus) {
-                    self.commit_time_buf();
-                }
                 if let Some(tm) = &mut self.todos_modal {
+                    tm.picker = None;
                     tm.focus = true;
                 }
                 self.acts.push(Act::GrabFocus);
             }
-            Hot::TodoTime(delta) => {
-                if let Some(tm) = &mut self.todos_modal {
-                    // 未设置时以「当前时刻 +5 分钟」为起点，按 5 分钟对齐
-                    let base = tm.pending.unwrap_or_else(|| {
-                        let hm = crate::api::local_hm_parts();
-                        let m = (hm.0 as i32 * 60 + hm.1 as i32 + 5 + 4) / 5 * 5;
-                        ((m / 60 % 24) as u8, (m % 60) as u8)
-                    });
-                    let mut mins = base.0 as i32 * 60 + base.1 as i32 + delta as i32;
-                    if mins < 0 {
-                        mins += 1440;
-                    }
-                    tm.pending = Some(((mins / 60 % 24) as u8, (mins % 60) as u8));
-                }
-            }
             Hot::TodoTimeClear => {
                 if let Some(tm) = &mut self.todos_modal {
                     tm.pending = None;
+                    tm.picker = None;
                 }
             }
-            Hot::TodosTimeChip => {
+            Hot::TodoHourBtn => {
                 if let Some(tm) = &mut self.todos_modal {
-                    // 进入直接输入模式：预填当前值便于修改
-                    tm.time_buf = tm.pending.map(|(h, m)| format!("{h:02}:{m:02}")).unwrap_or_default();
-                    tm.time_focus = true;
-                    tm.focus = false;
+                    tm.picker = if tm.picker == Some(0) { None } else { Some(0) };
+                    if let Some(t) = &mut self.todos_modal {
+                        t.focus = false;
+                    }
                 }
-                self.acts.push(Act::GrabFocus);
+            }
+            Hot::TodoMinBtn => {
+                if let Some(tm) = &mut self.todos_modal {
+                    tm.picker = if tm.picker == Some(1) { None } else { Some(1) };
+                    if let Some(t) = &mut self.todos_modal {
+                        t.focus = false;
+                    }
+                }
+            }
+            Hot::TodoPickH(h) => {
+                if let Some(tm) = &mut self.todos_modal {
+                    let m = tm.pending.map(|(_, m)| m).unwrap_or(0);
+                    tm.pending = Some((h, m));
+                    tm.picker = None;
+                }
+            }
+            Hot::TodoPickM(m) => {
+                if let Some(tm) = &mut self.todos_modal {
+                    let h = tm.pending.map(|(h, _)| h).unwrap_or_else(|| crate::api::local_hm_parts().0);
+                    tm.pending = Some((h, m));
+                    tm.picker = None;
+                }
             }
             Hot::TodosAddBtn => self.add_todo_from_input(),
             Hot::AlTodoAdd => {
@@ -540,10 +547,10 @@ impl Ui {
                 self.commit_qw_creds();
             }
         }
-        // 待办时刻输入失焦 → 提交
-        if !matches!(h, Hot::TodosTimeChip | Hot::TodoTime(_) | Hot::TodoTimeClear) {
-            if self.todos_modal.as_ref().map_or(false, |tm| tm.time_focus) {
-                self.commit_time_buf();
+        // 待办下拉：点击其他区域收起
+        if !matches!(h, Hot::TodoHourBtn | Hot::TodoMinBtn | Hot::TodoPickH(_) | Hot::TodoPickM(_) | Hot::TodoTimeClear) {
+            if let Some(tm) = &mut self.todos_modal {
+                tm.picker = None;
             }
         }
     }
@@ -610,24 +617,6 @@ impl Ui {
         });
     }
 
-    /// 提交时刻输入缓冲（如 "9:30"）到 pending；无效则保持原值。
-    fn commit_time_buf(&mut self) {
-        if let Some(tm) = &mut self.todos_modal {
-            let b = tm.time_buf.trim().replace('：', ":");
-            if let Some(ci) = b.find(':') {
-                let h = b[..ci].parse::<u8>().ok();
-                let m = b[ci + 1..].parse::<u8>().ok();
-                if let (Some(h), Some(m)) = (h, m) {
-                    if h < 24 && m < 60 {
-                        tm.pending = Some((h, m));
-                    }
-                }
-            }
-            tm.time_buf.clear();
-            tm.time_focus = false;
-        }
-    }
-
     /// 打开待办弹窗：date=Some 当天编辑；None 总览。
     fn open_todos(&mut self, date: Option<Date>) {
         self.close_picker();
@@ -640,8 +629,7 @@ impl Ui {
             input: String::new(),
             focus: date.is_some(),
             pending: None,
-            time_focus: false,
-            time_buf: String::new(),
+            picker: None,
             anim: a,
         });
         // 弹窗需要键盘输入：请求宿主把前台焦点拉回面板窗口
@@ -841,29 +829,6 @@ impl Ui {
         }
         // 待办弹窗 / 到点提醒的编辑键
         if let Some(tm) = &mut self.todos_modal {
-            // 时刻直接输入模式：只接受数字与冒号
-            if tm.time_focus {
-                match vk {
-                    Self::VK_ESCAPE => {
-                        if let Some(tm) = &mut self.todos_modal {
-                            tm.time_focus = false;
-                            tm.time_buf.clear();
-                        }
-                        return true;
-                    }
-                    Self::VK_RETURN => {
-                        self.commit_time_buf();
-                        return true;
-                    }
-                    Self::VK_BACK => {
-                        if let Some(tm) = &mut self.todos_modal {
-                            tm.time_buf.pop();
-                        }
-                        return true;
-                    }
-                    _ => return true,
-                }
-            }
             if tm.focus {
                 match vk {
                     Self::VK_ESCAPE => {
@@ -993,13 +958,6 @@ impl Ui {
         }
         // 待办输入框
         if let Some(tm) = &mut self.todos_modal {
-            if tm.time_focus {
-                // 时刻缓冲只收数字与冒号，最长 5 字符（HH:MM）
-                if (ch.is_ascii_digit() || ch == ':' || ch == '：') && tm.time_buf.chars().count() < 5 {
-                    tm.time_buf.push(ch);
-                }
-                return;
-            }
             if tm.focus {
                 if tm.input.chars().count() < 80 {
                     tm.input.push(ch);

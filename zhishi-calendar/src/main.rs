@@ -210,6 +210,40 @@ unsafe extern "system" {
     fn CallNextHookEx(hhk: isize, ncode: i32, wparam: usize, lparam: isize) -> isize;
 }
 
+#[repr(C)]
+struct ImeCandidateForm {
+    dw_index: u32,
+    pt_x: i32,
+    pt_y: i32,
+    dw_style: u32,
+    rc: [i32; 4],
+}
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(hwnd: *mut c_void) -> *mut c_void;
+    fn ImmReleaseContext(hwnd: *mut c_void, ctx: *mut c_void) -> i32;
+    fn ImmSetCandidateWindow(ctx: *mut c_void, form: *const ImeCandidateForm) -> i32;
+}
+
+/// 把输入法候选窗强制放到当前输入光标处（自绘窗口没有真实文本流，必须显式设置）。
+unsafe fn set_ime_caret_pos(hwnd: *mut c_void, x: i32, y: i32) {
+    let ctx = ImmGetContext(hwnd);
+    if ctx.is_null() {
+        return;
+    }
+    const CFS_FORCE_POSITION: u32 = 0x20;
+    let form = ImeCandidateForm {
+        dw_index: 0,
+        pt_x: x,
+        pt_y: y,
+        dw_style: CFS_FORCE_POSITION,
+        rc: [0; 4],
+    };
+    ImmSetCandidateWindow(ctx, &form);
+    ImmReleaseContext(hwnd, ctx);
+}
+
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn Shell_NotifyIconW(msg: u32, data: *mut NotifyIconData) -> i32;
@@ -530,12 +564,12 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             if state == "todos" {
                 ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
                     date: Some(today), tab: 0, input: String::new(), focus: false,
-                    pending: Some((15, 30)), time_focus: false, time_buf: String::new(), anim: a,
+                    pending: Some((15, 30)), picker: None, anim: a,
                 });
             } else if state == "todos_ov" {
                 ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
                     date: None, tab: 2, input: String::new(), focus: false,
-                    pending: None, time_focus: false, time_buf: String::new(), anim: a,
+                    pending: None, picker: None, anim: a,
                 });
             } else {
                 ui.reminder = Some(zhishi_calendar::ui::Reminder { id: 2 });
@@ -1774,6 +1808,14 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             }
             Some(0)
         }
+        // 输入法开始组字：把候选窗拉到输入光标处
+        0x028D /*WM_IME_STARTCOMPOSITION*/ => {
+            let a = app.borrow();
+            if let Some((cx, cy)) = a.ui.caret.get() {
+                unsafe { set_ime_caret_pos(hwnd as *mut c_void, (cx * a.scale).round() as i32, (cy * a.scale).round() as i32 + (24.0 * a.scale) as i32) };
+            }
+            None
+        }
         WM_TIMER => {
             // 守卫定时器：鼠标按下且位于面板外 → 自动收起（比等待失活更可靠）
             if wparam == 2 {
@@ -2196,6 +2238,8 @@ fn run() -> windows_canvas::Result<()> {
                         let py = (cy * a.scale).round() as i32;
                         SetCaretPos(px, py);
                         ShowCaret(a.hwnd);
+                        // 候选窗跟随光标（微软拼音等按此位置弹出）
+                        set_ime_caret_pos(a.hwnd, px, py + (24.0 * a.scale) as i32);
                     }
                     None => {
                         HideCaret(a.hwnd);

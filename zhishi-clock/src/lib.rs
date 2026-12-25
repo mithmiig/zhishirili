@@ -410,11 +410,18 @@ unsafe fn attach_all() {
 }
 
 /// 加宽时钟窗口以容纳两行文本。
-/// 关键：时钟是 TrayNotifyWnd 的子窗口，只加宽子窗口会被父窗口裁剪。
-/// 顺序必须是：先按需把父窗口向左加宽（保持时钟右缘原位置不动），再把子窗口向左扩展。
-/// 两者都要每帧校验（上一版子窗口加宽成功后提前 return，导致父窗口从未被加宽）。
+/// 时钟是 TrayNotifyWnd 的子窗口：先向左加宽父窗口，再把子窗口向左扩展（右缘不动）。
+/// 安全策略：每一步都校验结果，父窗口不配合或子窗口被推出可视区时，
+/// 恢复原始几何并放弃加宽（保持原生宽度，时间开头可见，绝不出现整块空白）。
+static CLOCK_ORIG: std::sync::Mutex<Option<(Rect, Rect)>> = std::sync::Mutex::new(None);
+/// 0=尝试加宽；1=已放弃（保持原生几何）
+static CLOCK_GIVEUP: AtomicU32 = AtomicU32::new(0);
+
 unsafe fn ensure_clock_width(hwnd: Hwnd) {
     const SWP: u32 = 0x4 | 0x10; // SWP_NOZORDER | SWP_NOACTIVATE
+    if CLOCK_GIVEUP.load(Ordering::Relaxed) != 0 {
+        return;
+    }
     let mut wr = Rect::default();
     if GetWindowRect(hwnd, &mut wr) == 0 {
         return;
@@ -423,9 +430,7 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
     if h <= 6 {
         return;
     }
-    // 目标宽度随任务栏高度缩放（100% 缩放下 48px 任务栏 → 约 220px）
     let target = ((h as f32) * 4.6).round() as i32;
-    let cur = wr.right - wr.left;
     let parent = GetParent(hwnd);
     if parent.is_null() {
         return;
@@ -434,22 +439,54 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
     if GetWindowRect(parent, &mut pr) == 0 {
         return;
     }
-    let pw = pr.right - pr.left;
-    let ph = pr.bottom - pr.top;
-    // 1) 父窗口左边界必须覆盖子窗口新左缘（留 4px 边距）
-    let child_new_left = wr.right - target;
-    if pr.left > child_new_left - 4 {
-        let d = pr.left - (child_new_left - 4);
-        // 上限保护：最多加宽 1.6 倍，防止异常坐标把父窗口拉飞
-        if d > 0 && pw + d < pw * 3 {
-            SetWindowPos(parent, std::ptr::null_mut(), pr.left - d, pr.top, pw + d, ph, SWP);
+    // 记录原始几何（首次）
+    {
+        let mut guard = CLOCK_ORIG.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some((wr, pr));
         }
     }
-    // 2) 子窗口：右缘不动、向左加宽（屏幕坐标 → 父窗口客户区坐标）
-    if cur < target - 2 {
+    let cur = wr.right - wr.left;
+    let child_new_left = wr.right - target;
+    let parent_ok = pr.left <= child_new_left - 4;
+    let child_ok = cur >= target - 2;
+    if parent_ok && child_ok {
+        return; // 已达标
+    }
+    let pw = pr.right - pr.left;
+    let ph = pr.bottom - pr.top;
+    // 1) 父窗口加宽（带范围保护）
+    if !parent_ok {
+        let d = pr.left - (child_new_left - 4);
+        if d <= 0 || d > 320 || pw + d > pw * 3 {
+            CLOCK_GIVEUP.store(1, Ordering::Relaxed);
+            return;
+        }
+        SetWindowPos(parent, std::ptr::null_mut(), pr.left - d, pr.top, pw + d, ph, SWP);
+        GetWindowRect(parent, &mut pr);
+        if pr.left > child_new_left - 4 {
+            // explorer 拒绝了父窗口调整：不动子窗口，保持原生避免空白
+            CLOCK_GIVEUP.store(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    // 2) 子窗口加宽并校验与父窗口的相交性
+    if !child_ok {
         let mut np = Point { x: child_new_left, y: wr.top };
         MapWindowPoints(std::ptr::null_mut(), parent, &mut np, 1);
         SetWindowPos(hwnd, std::ptr::null_mut(), np.x, np.y, target, h, SWP);
+        let mut nr = Rect::default();
+        GetWindowRect(hwnd, &mut nr);
+        let overlap = nr.right > pr.left && nr.left < pr.right && nr.bottom > pr.top && nr.top < pr.bottom;
+        let sane = nr.right - nr.left >= target - 4 && nr.top >= pr.top - 4 && nr.bottom <= pr.bottom + 4;
+        if !overlap || !sane {
+            // 结果异常：恢复原始几何并放弃
+            let orig = CLOCK_ORIG.lock().unwrap().map(|(c, _)| c).unwrap_or(nr);
+            let mut op = Point { x: orig.left, y: orig.top };
+            MapWindowPoints(std::ptr::null_mut(), parent, &mut op, 1);
+            SetWindowPos(hwnd, std::ptr::null_mut(), op.x, op.y, orig.right - orig.left, orig.bottom - orig.top, SWP);
+            CLOCK_GIVEUP.store(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -466,6 +503,9 @@ unsafe fn attach_clock(hwnd: Hwnd) {
     SetTimer(hwnd, TIMER_ID, 1000, 0);
     LAST_KEY.store(0, Ordering::Relaxed);
     LIGHT_STATE.store(2, Ordering::Relaxed);
+    // 新附着：重置加宽状态并重试（任务栏可能已重建）
+    CLOCK_GIVEUP.store(0, Ordering::Relaxed);
+    *CLOCK_ORIG.lock().unwrap() = None;
     ensure_clock_width(hwnd);
     InvalidateRect(hwnd, std::ptr::null(), 1);
     UpdateWindow(hwnd);

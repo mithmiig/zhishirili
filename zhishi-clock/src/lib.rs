@@ -430,8 +430,8 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
     if h <= 6 {
         return;
     }
-    // 目标宽度随任务栏高度缩放（加宽让字号可以更大）
-    let target = ((h as f32) * 5.4).round() as i32;
+    // 目标宽度随任务栏高度缩放（更宽 → 字号可以更大）
+    let target = ((h as f32) * 6.2).round() as i32;
     let parent = GetParent(hwnd);
     if parent.is_null() {
         return;
@@ -839,10 +839,11 @@ unsafe fn paint_clock(hwnd: Hwnd) {
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
 
-    // 字号自适应：以窗口高度为基准尽量放大（两行 + 行距需装进任务栏高度），宽度放不下时逐级缩小
-    let pad = (w / 24).max(2);
+    // 字号自适应：从「两行刚好占满任务栏高度」的大字号起步，宽度放不下才逐级缩小。
+    // （此前只从 36% 高度起步且不会放大，窗口加宽后字号白白浪费）
+    let pad = (w / 28).max(2);
     let max_w = w - pad * 2;
-    let mut fpx = ((h as f32) * 0.36).floor() as i32;
+    let mut fpx = ((h as f32) * 0.42).floor() as i32;
     if fpx < 8 {
         fpx = 8;
     }
@@ -886,7 +887,7 @@ unsafe fn paint_clock(hwnd: Hwnd) {
     if !font.is_null() {
         SetBkMode(hdc, 1 /*TRANSPARENT*/);
         SetTextColor(hdc, 0x00FF_FFFF);
-        let lh = ((fpx as f32) * 1.30).round() as i32;
+        let lh = ((fpx as f32) * 1.18).round() as i32;
         let total = lh * 2;
         let top = (h - total) / 2;
         // 目标效果图为左对齐排版

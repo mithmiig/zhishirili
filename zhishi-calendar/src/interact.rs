@@ -76,6 +76,9 @@ pub enum Hot {
     TodosDel(u64),
     TodosInput,
     TodosAddBtn,
+    /// 提醒时刻步进（分钟数：-60/-10/+10/+60）与清除
+    TodoTime(i8),
+    TodoTimeClear,
     /// 黄历区当天待办：勾选 / 删除 / 添加
     AlTodoToggle(u64),
     AlTodoDel(u64),
@@ -120,6 +123,8 @@ pub enum Act {
     SetTrayIcon(bool),
     /// 待办数据变化（宿主负责落盘 todos.json）
     TodosChanged,
+    /// 弹窗/输入框需要键盘焦点（宿主 SetForegroundWindow + SetFocus）
+    GrabFocus,
 }
 
 impl Ui {
@@ -210,6 +215,10 @@ impl Ui {
 
     /// 是否仍有动画在播放（决定下一帧的定时器间隔）。
     pub fn animating(&self, now: f64) -> bool {
+        // 待办输入框聚焦时光标持续闪烁，需要保持逐帧刷新
+        if matches!(&self.todos_modal, Some(tm) if tm.focus) {
+            return true;
+        }
         if self.wxc.active() || self.pop.running(now) || self.picker_anim.running(now) || self.settings_anim.running(now) || self.al_anim.running(now) {
             return true;
         }
@@ -438,6 +447,27 @@ impl Ui {
                 if let Some(tm) = &mut self.todos_modal {
                     tm.focus = true;
                 }
+                self.acts.push(Act::GrabFocus);
+            }
+            Hot::TodoTime(delta) => {
+                if let Some(tm) = &mut self.todos_modal {
+                    // 未设置时以「当前时刻 +5 分钟」为起点，按 5 分钟对齐
+                    let base = tm.pending.unwrap_or_else(|| {
+                        let hm = crate::api::local_hm_parts();
+                        let m = (hm.0 as i32 * 60 + hm.1 as i32 + 5 + 4) / 5 * 5;
+                        ((m / 60 % 24) as u8, (m % 60) as u8)
+                    });
+                    let mut mins = base.0 as i32 * 60 + base.1 as i32 + delta as i32;
+                    if mins < 0 {
+                        mins += 1440;
+                    }
+                    tm.pending = Some(((mins / 60 % 24) as u8, (mins % 60) as u8));
+                }
+            }
+            Hot::TodoTimeClear => {
+                if let Some(tm) = &mut self.todos_modal {
+                    tm.pending = None;
+                }
             }
             Hot::TodosAddBtn => self.add_todo_from_input(),
             Hot::AlTodoAdd => {
@@ -568,26 +598,34 @@ impl Ui {
             tab,
             input: String::new(),
             focus: date.is_some(),
+            pending: None,
             anim: a,
         });
+        // 弹窗需要键盘输入：请求宿主把前台焦点拉回面板窗口
+        if date.is_some() {
+            self.acts.push(Act::GrabFocus);
+        }
     }
 
     fn close_todos(&mut self) {
         self.todos_modal = None;
     }
 
-    /// 提交输入框内容（回车 / 添加按钮）。
+    /// 提交输入框内容（回车 / 添加按钮）。时刻优先取输入前缀（如 9:30），否则用时间选择器。
     fn add_todo_from_input(&mut self) {
         let Some(tm) = &self.todos_modal else { return };
         let Some(date) = tm.date else { return };
         let raw = tm.input.clone();
+        let pending = tm.pending;
         let (time, text) = todo::parse_time_prefix(&raw);
+        let time = time.or(pending);
         if text.trim().is_empty() {
             return;
         }
         if todo::add(&mut self.todos, date, text, time).is_some() {
             if let Some(tm) = &mut self.todos_modal {
                 tm.input.clear();
+                tm.pending = None;
             }
             self.acts.push(Act::TodosChanged);
             self.rebuild();

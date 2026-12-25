@@ -93,6 +93,8 @@ pub struct TodosModal {
     pub tab: u8,
     pub input: String,
     pub focus: bool,
+    /// 时间选择器暂存的提醒时刻（None=不定时）
+    pub pending: Option<(u8, u8)>,
     pub anim: crate::anim::OneShot,
 }
 
@@ -494,7 +496,7 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
     let is_day = tm.date.is_some();
     let rows = list.len().min(8);
     let tabs_h = if is_day { 0.0 } else { 34.0 };
-    let input_h = if is_day { 46.0 } else { 0.0 };
+    let input_h = if is_day { 46.0 + 34.0 } else { 0.0 }; // 输入行 + 提醒时刻选择行
     let h = 48.0 + tabs_h + if list.is_empty() { 40.0 } else { rows as f32 * 30.0 + 6.0 } + input_h + 14.0;
     let x = (pw - width) / 2.0;
     let y = ((ph - h) / 2.0).max(10.0);
@@ -594,10 +596,18 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
         let t_input = Ts::new(11.5, WEIGHT_NORMAL, 0.0);
         let ih = p.text_height(&t_input);
         let iy = by + (bh - ih) / 2.0;
+        let mut text_w = 0.0f32;
         if tm.input.is_empty() {
-            p.text_trim(s, bx + 10.0, iy, bw - 20.0, "如 9:30 买菜（时刻可省略）", &t_input, pal().placeholder);
+            let ph = "输入待办内容…";
+            p.text_trim(s, bx + 10.0, iy, bw - 20.0, ph, &t_input, pal().placeholder);
+            text_w = p.text_width(&t_input, ph).min(bw - 24.0);
         } else {
             p.text_trim(s, bx + 10.0, iy, bw - 20.0, &tm.input, &t_input, pal().text);
+            text_w = p.text_width(&t_input, &tm.input).min(bw - 24.0);
+        }
+        // 闪烁光标：聚焦时显示在文字末尾，提示可输入
+        if tm.focus && ((ui.now * 2.0) as i64) % 2 == 0 {
+            p.fill_rect(s, bx + 10.0 + text_w + 2.0, by + 7.0, 1.5, bh - 14.0, pal().accent);
         }
         // 添加按钮
         let (ax, aw) = (bx + bw + 8.0, 56.0f32);
@@ -607,6 +617,41 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
         let t_add = Ts::new(11.5, WEIGHT_SEMI, 0.0);
         let aw2 = p.text_width(&t_add, "添加");
         p.text(s, ax + (aw - aw2) / 2.0, by + (bh - ih) / 2.0, "添加", &t_add, WHITE);
+
+        // 提醒时刻选择行
+        let ry = by + bh + 6.0;
+        let t_lab = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+        p.text(s, x + 14.0, ry + 8.5, "提醒", &t_lab, pal().text3);
+        let time_txt = match tm.pending {
+            Some((hh, mm)) => format!("{hh:02}:{mm:02}"),
+            None => "不定时".to_string(),
+        };
+        let t_time = Ts::new(11.5, WEIGHT_SEMI, 0.0).tab();
+        let tw = p.text_width(&t_time, &time_txt);
+        let (cx0, cw0) = (x + 44.0, 64.0f32);
+        p.fill_rrect(s, cx0, ry, cw0, 26.0, 7.0, pal().accent_soft);
+        let ch0 = p.text_height(&t_time);
+        p.text(s, cx0 + (cw0 - tw) / 2.0, ry + (26.0 - ch0) / 2.0, &time_txt, &t_time, pal().accent_text);
+        // 步进按钮
+        let steps: [(i8, &str); 4] = [(-60, "-1时"), (-10, "-10"), (10, "+10"), (60, "+1时")];
+        let mut sx = cx0 + cw0 + 8.0;
+        for (d, label) in steps {
+            let sw = 44.0f32;
+            ui.add_hot(Hot::TodoTime(d), sx, ry, sw, 26.0);
+            let hv = ui.ham(Hot::TodoTime(d));
+            p.fill_rrect(s, sx, ry, sw, 26.0, 7.0, mix(pal().chip_soft, pal().chip_soft_hover, hv));
+            let t_step = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
+            let lw = p.text_width(&t_step, label);
+            let lh0 = p.text_height(&t_step);
+            p.text(s, sx + (sw - lw) / 2.0, ry + (26.0 - lh0) / 2.0, label, &t_step, pal().text2);
+            sx += sw + 5.0;
+        }
+        // 清除定时
+        if tm.pending.is_some() {
+            ui.add_hot(Hot::TodoTimeClear, sx, ry, 24.0, 26.0);
+            let hv = ui.ham(Hot::TodoTimeClear);
+            p.text(s, sx + 4.0, ry + 5.0, "✕", &Ts::new(11.0, WEIGHT_NORMAL, 0.0), mix(pal().text3, pal().rest, hv));
+        }
     }
 }
 

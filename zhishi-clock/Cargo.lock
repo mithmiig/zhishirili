@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "zhishi-clock"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "tyme4rs",
 ]

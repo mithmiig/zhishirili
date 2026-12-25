@@ -409,8 +409,11 @@ unsafe fn attach_all() {
     }
 }
 
-/// 加宽时钟窗口以容纳两行文本（右缘锚定、向左扩展；子窗口坐标需换算到父窗口）。
-/// explorer 在任务栏重建 / DPI 变化时可能重置宽度，因此 WM_TIMER 里每秒比对纠偏。
+/// 加宽时钟窗口以容纳两行文本。
+/// 关键：时钟是 TrayNotifyWnd 的子窗口，只加宽子窗口会被父窗口裁剪
+/// （实测现象：只剩每行末尾的「圣诞节/冬月十七」可见）。
+/// 因此先把父窗口向左加宽，再把子窗口右对齐铺满；父窗口内左侧的托盘图标会随父窗口整体左移。
+/// explorer 在任务栏重建 / DPI 变化时可能重置宽度，WM_TIMER 每秒比对纠偏。
 /// 注意：这是系统级窗口改动，装好后必须人工验证托盘图标排布是否被遮挡。
 unsafe fn ensure_clock_width(hwnd: Hwnd) {
     let mut wr = Rect::default();
@@ -422,19 +425,33 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
         return;
     }
     let cur = wr.right - wr.left;
-    // 目标宽度随任务栏高度缩放（100% 缩放下 48px 任务栏 → 约 210px，覆盖「17:50:45 星期五 圣诞节」）
-    let target = ((h as f32) * 4.4).round() as i32;
+    // 目标宽度随任务栏高度缩放（100% 缩放下 48px 任务栏 → 约 210px，覆盖「11:59:59 星期五 圣诞节」）
+    let target = ((h as f32) * 4.6).round() as i32;
     if cur >= target - 2 {
         return;
     }
-    // 时钟是 TrayNotifyWnd 的子窗口：屏幕坐标 → 父窗口客户区坐标
     let parent = GetParent(hwnd);
-    let mut pt = Point { x: wr.left, y: wr.top };
-    if !parent.is_null() {
-        MapWindowPoints(std::ptr::null_mut(), parent, &mut pt, 1);
+    if parent.is_null() {
+        return;
     }
+    let mut pr = Rect::default();
+    if GetWindowRect(parent, &mut pr) == 0 {
+        return;
+    }
+    let pw = pr.right - pr.left;
+    let ph = pr.bottom - pr.top;
     // SWP_NOZORDER(0x4) | SWP_NOACTIVATE(0x10)
-    SetWindowPos(hwnd, std::ptr::null_mut(), pt.x - (target - cur), pt.y, target, h, 0x4 | 0x10);
+    const SWP: u32 = 0x4 | 0x10;
+    // 1) 父窗口向左加宽到能容纳子窗口（右侧留 8px 原边距）
+    let need = target + 8;
+    if pw < need {
+        SetWindowPos(parent, std::ptr::null_mut(), pr.left - (need - pw), pr.top, need, ph, SWP);
+        GetWindowRect(parent, &mut pr);
+    }
+    // 2) 子窗口：右缘对齐父窗口右缘、宽度 target，屏幕坐标 → 父窗口客户区坐标
+    let mut np = Point { x: pr.right - target, y: wr.top };
+    MapWindowPoints(std::ptr::null_mut(), parent, &mut np, 1);
+    SetWindowPos(hwnd, std::ptr::null_mut(), np.x, np.y, target, h, SWP);
 }
 
 unsafe fn attach_clock(hwnd: Hwnd) {

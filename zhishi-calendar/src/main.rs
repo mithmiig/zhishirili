@@ -180,6 +180,7 @@ unsafe extern "system" {
     fn KillTimer(hwnd: *mut c_void, id: usize) -> i32;
     fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+    fn SetFocus(hwnd: *mut c_void) -> *mut c_void;
     fn DestroyWindow(hwnd: *mut c_void) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
@@ -524,11 +525,11 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             a.fire(0.0);
             if state == "todos" {
                 ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
-                    date: Some(today), tab: 0, input: String::new(), focus: false, anim: a,
+                    date: Some(today), tab: 0, input: String::new(), focus: false, pending: Some((15, 30)), anim: a,
                 });
             } else if state == "todos_ov" {
                 ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
-                    date: None, tab: 2, input: String::new(), focus: false, anim: a,
+                    date: None, tab: 2, input: String::new(), focus: false, pending: None, anim: a,
                 });
             } else {
                 ui.reminder = Some(zhishi_calendar::ui::Reminder { id: 2 });
@@ -1067,6 +1068,20 @@ impl App {
             match a {
                 Act::TodosChanged => {
                     zhishi_calendar::todo::save(&self.ui.todos);
+                }
+                Act::GrabFocus => {
+                    // 待办输入需要键盘焦点：与 show_panel 相同的AttachThreadInput兜底
+                    unsafe {
+                        let fg = GetForegroundWindow();
+                        let my_tid = GetCurrentThreadId();
+                        let fg_tid = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+                        let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+                        SetForegroundWindow(self.hwnd);
+                        SetFocus(self.hwnd);
+                        if attached {
+                            AttachThreadInput(my_tid, fg_tid, 0);
+                        }
+                    }
                 }
                 Act::CloseWindow => {
                     self.hide_panel();

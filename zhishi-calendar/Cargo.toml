@@ -1,6 +1,6 @@
 [package]
 name = "zhishi-calendar"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 description = "凡日历：轻量的 Windows 桌面日历小工具（月历 / 农历 / 节假日 / 黄历 / 天气），基于知时日历（Mad-hu/zhishi-calendar, MIT）改造"
 authors = ["mithmiig"]

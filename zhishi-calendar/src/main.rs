@@ -181,6 +181,10 @@ unsafe extern "system" {
     fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     fn SetFocus(hwnd: *mut c_void) -> *mut c_void;
+    fn CreateCaret(hwnd: *mut c_void, bmp: *mut c_void, w: u32, h: u32) -> i32;
+    fn SetCaretPos(x: i32, y: i32) -> i32;
+    fn ShowCaret(hwnd: *mut c_void) -> i32;
+    fn HideCaret(hwnd: *mut c_void) -> i32;
     fn DestroyWindow(hwnd: *mut c_void) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
@@ -525,11 +529,13 @@ fn capture(path: &str) -> windows_canvas::Result<()> {
             a.fire(0.0);
             if state == "todos" {
                 ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
-                    date: Some(today), tab: 0, input: String::new(), focus: false, pending: Some((15, 30)), anim: a,
+                    date: Some(today), tab: 0, input: String::new(), focus: false,
+                    pending: Some((15, 30)), time_focus: false, time_buf: String::new(), anim: a,
                 });
             } else if state == "todos_ov" {
                 ui.todos_modal = Some(zhishi_calendar::ui::TodosModal {
-                    date: None, tab: 2, input: String::new(), focus: false, pending: None, anim: a,
+                    date: None, tab: 2, input: String::new(), focus: false,
+                    pending: None, time_focus: false, time_buf: String::new(), anim: a,
                 });
             } else {
                 ui.reminder = Some(zhishi_calendar::ui::Reminder { id: 2 });
@@ -1080,6 +1086,10 @@ impl App {
                         SetFocus(self.hwnd);
                         if attached {
                             AttachThreadInput(my_tid, fg_tid, 0);
+                        }
+                        // 光标已随窗口创建，这里只需确保显示
+                        if self.ui.caret.get().is_some() {
+                            ShowCaret(self.hwnd);
                         }
                     }
                 }
@@ -1942,6 +1952,8 @@ fn run() -> windows_canvas::Result<()> {
     MOUSE_HOOK.store(mhook, Ordering::Relaxed);
     let tray_visible = app.borrow().cfg.tray_icon;
     add_tray_icon(hwnd as *mut c_void, tray_visible);
+    // GDI 光标（1px 宽，自绘闪烁光标另算）：主要供输入法定位候选窗
+    unsafe { CreateCaret(hwnd as *mut c_void, std::ptr::null_mut(), 1, (22.0 * sys_scale) as u32) };
     {
         let mut a = app.borrow_mut();
         a.hwnd = hwnd as *mut c_void;
@@ -2176,6 +2188,20 @@ fn run() -> windows_canvas::Result<()> {
             zhishi_calendar::ui::draw(&painter, &s, &a.ui);
             drop(s);
             let _ = chain.present()?;
+            // 同步 GDI 光标位置：输入法候选窗按光标位置弹出（面板为 DPI 缩放坐标 → 物理像素）
+            unsafe {
+                match a.ui.caret.get() {
+                    Some((cx, cy)) => {
+                        let px = (cx * a.scale).round() as i32;
+                        let py = (cy * a.scale).round() as i32;
+                        SetCaretPos(px, py);
+                        ShowCaret(a.hwnd);
+                    }
+                    None => {
+                        HideCaret(a.hwnd);
+                    }
+                }
+            }
         }
 
         // 动画期间以 ~60fps 定时重绘，静止时停表（依赖秒级时钟线程唤醒）

@@ -95,6 +95,10 @@ pub struct TodosModal {
     pub focus: bool,
     /// 时间选择器暂存的提醒时刻（None=不定时）
     pub pending: Option<(u8, u8)>,
+    /// 正在直接输入时刻（点击时刻胶囊进入）
+    pub time_focus: bool,
+    /// 时刻输入缓冲（如 "9:30"），回车/失焦时解析进 pending
+    pub time_buf: String,
     pub anim: crate::anim::OneShot,
 }
 
@@ -163,6 +167,8 @@ pub struct Ui {
     pub reminder_anim: Option<crate::anim::OneShot>,
     /// 双击判定：上次点击的日期格索引与时间戳
     pub last_cell: Option<(usize, f64)>,
+    /// 输入光标位置（面板逻辑坐标；宿主换算后设置 GDI 光标，供输入法候选窗定位）
+    pub caret: std::cell::Cell<Option<(f32, f32)>>,
     /// 高度不足时的左右布局
     pub landscape: bool,
     /// 设置页内容可滚动的最大距离（绘制时更新，供滚轮事件限制范围）
@@ -225,6 +231,7 @@ impl Ui {
             reminder: None,
             reminder_anim: None,
             last_cell: None,
+            caret: std::cell::Cell::new(None),
             landscape: false,
             settings_max_scroll: std::cell::Cell::new(0.0),
             hot_off: std::cell::Cell::new((0.0, 0.0)),
@@ -606,8 +613,12 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
             text_w = p.text_width(&t_input, &tm.input).min(bw - 24.0);
         }
         // 闪烁光标：聚焦时显示在文字末尾，提示可输入
+        ui.caret.set(None);
         if tm.focus && ((ui.now * 2.0) as i64) % 2 == 0 {
             p.fill_rect(s, bx + 10.0 + text_w + 2.0, by + 7.0, 1.5, bh - 14.0, pal().accent);
+        }
+        if tm.focus {
+            ui.caret.set(Some((bx + 10.0 + text_w + 2.0, by + 7.0)));
         }
         // 添加按钮
         let (ax, aw) = (bx + bw + 8.0, 56.0f32);
@@ -618,20 +629,32 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
         let aw2 = p.text_width(&t_add, "添加");
         p.text(s, ax + (aw - aw2) / 2.0, by + (bh - ih) / 2.0, "添加", &t_add, WHITE);
 
-        // 提醒时刻选择行
+        // 提醒时刻选择行：胶囊可点击直接输入任意时刻，旁边步进按钮微调
         let ry = by + bh + 6.0;
         let t_lab = Ts::new(10.5, WEIGHT_NORMAL, 0.0);
         p.text(s, x + 14.0, ry + 8.5, "提醒", &t_lab, pal().text3);
-        let time_txt = match tm.pending {
-            Some((hh, mm)) => format!("{hh:02}:{mm:02}"),
-            None => "不定时".to_string(),
+        let (cx0, cw0) = (x + 44.0, 64.0f32);
+        ui.add_hot(Hot::TodosTimeChip, cx0, ry, cw0, 26.0);
+        let chip_h = ui.ham(Hot::TodosTimeChip);
+        let time_txt = if tm.time_focus {
+            if tm.time_buf.is_empty() { "输入时刻".to_string() } else { tm.time_buf.clone() }
+        } else {
+            match tm.pending {
+                Some((hh, mm)) => format!("{hh:02}:{mm:02}"),
+                None => "不定时".to_string(),
+            }
         };
         let t_time = Ts::new(11.5, WEIGHT_SEMI, 0.0).tab();
         let tw = p.text_width(&t_time, &time_txt);
-        let (cx0, cw0) = (x + 44.0, 64.0f32);
-        p.fill_rrect(s, cx0, ry, cw0, 26.0, 7.0, pal().accent_soft);
+        p.fill_rrect(s, cx0, ry, cw0, 26.0, 7.0, mix(pal().accent_soft, pal().accent_border_strong, chip_h * 0.4));
+        if tm.time_focus {
+            p.stroke_rrect(s, cx0 + 0.5, ry + 0.5, cw0 - 1.0, 25.0, 6.5, pal().accent, 1.2);
+        }
         let ch0 = p.text_height(&t_time);
-        p.text(s, cx0 + (cw0 - tw) / 2.0, ry + (26.0 - ch0) / 2.0, &time_txt, &t_time, pal().accent_text);
+        p.text(s, cx0 + (cw0 - tw) / 2.0, ry + (26.0 - ch0) / 2.0, &time_txt, &t_time, if tm.time_focus || tm.pending.is_some() { pal().accent_text } else { pal().text3 });
+        if tm.time_focus {
+            ui.caret.set(Some((cx0 + (cw0 - tw) / 2.0 + tw + 2.0, ry + 5.0)));
+        }
         // 步进按钮
         let steps: [(i8, &str); 4] = [(-60, "-1时"), (-10, "-10"), (10, "+10"), (60, "+1时")];
         let mut sx = cx0 + cw0 + 8.0;
@@ -647,7 +670,7 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
             sx += sw + 5.0;
         }
         // 清除定时
-        if tm.pending.is_some() {
+        if tm.pending.is_some() && !tm.time_focus {
             ui.add_hot(Hot::TodoTimeClear, sx, ry, 24.0, 26.0);
             let hv = ui.ham(Hot::TodoTimeClear);
             p.text(s, sx + 4.0, ry + 5.0, "✕", &Ts::new(11.0, WEIGHT_NORMAL, 0.0), mix(pal().text3, pal().rest, hv));
@@ -1105,14 +1128,9 @@ fn almanac_metrics(p: &Painter, ui: &Ui, top: f32) -> AlmanacMetrics {
     // 元信息行数：天气就绪时多一行常驻「湿度 · 过敏」
     let meta_rows = 3.0f32 + if matches!(ui.wx, WxView::Ok(_)) { 1.0 } else { 0.0 };
     let metas_h = 1.0 + 7.0 + meta_rows * 15.95 + (meta_rows - 1.0) * 3.0;
-    // 选中日期的待办区（主入口：单击选中即展示）
+    // 选中日期的待办入口（单行，避免撑高面板造成空白）
     let sel_cnt = ui.todos.iter().filter(|t| t.date == ui.selected).count();
-    let todos_h = if sel_cnt == 0 {
-        0.0
-    } else {
-        let rows = sel_cnt.min(6) + 1; // +「＋ 添加待办」行
-        1.0 + 7.0 + rows as f32 * 21.0 + 6.0
-    };
+    let todos_h = if sel_cnt == 0 { 0.0 } else { 1.0 + 7.0 + 24.0 + 6.0 };
     let card_h = (metas_y + metas_h + 10.0 + todos_h) - top;
 
     AlmanacMetrics {
@@ -1274,9 +1292,9 @@ fn draw_almanac_inner(p: &Painter, s: &DrawingSession, ui: &Ui) {
         p.text_trim(s, left, y, right - left, meta, &t_meta, color);
     }
 
-    // 选中日期的待办列表（主入口）
-    let sel_todos: Vec<&crate::todo::Todo> = ui.todos.iter().filter(|t| t.date == ui.selected).collect();
-    if !sel_todos.is_empty() {
+    // 选中日期的待办入口：单行「N 条待办 · 点击查看」，点击打开当天弹窗
+    let sel_cnt = ui.todos.iter().filter(|t| t.date == ui.selected).count();
+    if sel_cnt > 0 {
         let sep_y = metas_text_y + metas.len() as f32 * (15.95 + 3.0) - 3.0 + 7.0;
         let mut dx = left;
         while dx < right {
@@ -1284,41 +1302,13 @@ fn draw_almanac_inner(p: &Painter, s: &DrawingSession, ui: &Ui) {
             p.fill_rect(s, dx, sep_y, w, 1.0, pal().line(0.10));
             dx += 5.0;
         }
-        let t_todo = Ts::new(11.0, WEIGHT_NORMAL, 14.0);
-        let t_time = Ts::new(10.0, WEIGHT_NORMAL, 12.0).tab();
-        let row_y0 = sep_y + 7.0;
-        let shown = sel_todos.len().min(6);
-        for (i, t) in sel_todos.iter().enumerate().take(shown) {
-            let y = row_y0 + i as f32 * 21.0;
-            // 勾选框
-            let bx = left;
-            let by = y + 2.5;
-            ui.add_hot(Hot::AlTodoToggle(t.id), bx, y, 16.0, 16.0);
-            if t.done {
-                p.fill_rrect(s, bx, by, 11.0, 11.0, 3.0, pal().accent);
-                let t_chk = Ts::new(8.5, WEIGHT_BOLD, 0.0);
-                p.text(s, bx + 1.8, by + 0.6, "✓", &t_chk, WHITE);
-            } else {
-                p.stroke_rrect(s, bx + 0.5, by + 0.5, 10.0, 10.0, 3.0, pal().radio_off, 1.2);
-            }
-            // 时刻 + 文本
-            let tx = bx + 18.0;
-            let tw = p.text_width(&t_time, "99:99 ");
-            if let Some((h, m)) = t.time {
-                p.text(s, tx, y + 1.5, &format!("{h:02}:{m:02}"), &t_time, pal().accent_text);
-            }
-            let text_color = if t.done { pal().text3 } else { pal().text2 };
-            p.text_trim(s, tx + tw, y + 0.5, right - tx - tw - 20.0, &t.text, &t_todo, text_color);
-            // 删除
-            ui.add_hot(Hot::AlTodoDel(t.id), right - 16.0, y, 16.0, 16.0);
-            let dh = ui.ham(Hot::AlTodoDel(t.id));
-            p.text(s, right - 13.0, y + 0.5, "✕", &t_time, mix(pal().text3, pal().rest, dh));
-        }
-        // ＋ 添加待办（打开当天编辑弹窗）
-        let ay = row_y0 + shown as f32 * 21.0;
-        ui.add_hot(Hot::AlTodoAdd, left, ay, 90.0, 18.0);
+        let undone = ui.todos.iter().filter(|t| t.date == ui.selected && !t.done).count();
+        let label = format!("📋 该日 {} 条待办（{} 条未完成）· 点击查看", sel_cnt, undone);
+        let t_todo = Ts::new(11.0, WEIGHT_SEMI, 14.0);
+        let ry = sep_y + 7.0;
+        ui.add_hot(Hot::AlTodoAdd, left, ry, right - left, 20.0);
         let ah = ui.ham(Hot::AlTodoAdd);
-        p.text(s, left, ay + 2.0, "＋ 添加待办", &t_todo, mix(pal().accent_text, pal().accent, ah));
+        p.text_trim(s, left, ry + 2.0, right - left, &label, &t_todo, mix(pal().accent_text, pal().accent, ah));
     }
     let _ = Vector2::new(0.0, 0.0);
 }

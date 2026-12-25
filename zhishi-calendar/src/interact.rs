@@ -76,9 +76,10 @@ pub enum Hot {
     TodosDel(u64),
     TodosInput,
     TodosAddBtn,
-    /// 提醒时刻步进（分钟数：-60/-10/+10/+60）与清除
+    /// 提醒时刻步进（分钟数：-60/-10/+10/+60）、清除、点击胶囊直接输入
     TodoTime(i8),
     TodoTimeClear,
+    TodosTimeChip,
     /// 黄历区当天待办：勾选 / 删除 / 添加
     AlTodoToggle(u64),
     AlTodoDel(u64),
@@ -259,6 +260,20 @@ impl Ui {
         if h == Some(Hot::Titlebar) {
             self.dragging = true;
         }
+        // 双击判定放在按下事件：第一次点击可能改变面板高度导致抬起时命中偏移而丢失双击
+        if let Some(Hot::Cell(i)) = h {
+            let dbl_ms = unsafe { GetDoubleClickTime() }.max(200) as f64 / 1000.0;
+            if self.last_cell.map_or(false, |(li, lt)| li == i && self.now - lt <= dbl_ms) {
+                if let Some(c) = self.cells.get(i) {
+                    let d = c.date;
+                    self.last_cell = None;
+                    self.down = None; // 吞掉本次抬起，避免重复分派
+                    self.open_todos(Some(d));
+                    return;
+                }
+            }
+            self.last_cell = Some((i, self.now));
+        }
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32) {
@@ -323,16 +338,6 @@ impl Ui {
                 if let Some(c) = self.cells.get(i) {
                     let d = c.date;
                     self.select_date(d);
-                    // 双击判定：系统双击时间内同一格二次点击 → 打开当天待办弹窗（辅入口）。
-                    // 第一次单击已执行选中，属可接受；限定同一 Cell 避免「快速连点两天」误触发。
-                    let dbl_ms = unsafe { GetDoubleClickTime() }.max(200) as f64 / 1000.0;
-                    let is_dbl = self.last_cell.map_or(false, |(li, lt)| li == i && self.now - lt <= dbl_ms);
-                    if is_dbl {
-                        self.last_cell = None;
-                        self.open_todos(Some(d));
-                    } else {
-                        self.last_cell = Some((i, self.now));
-                    }
                 }
             }
             Hot::PickerNav(d) => {
@@ -444,6 +449,9 @@ impl Ui {
                 self.rebuild();
             }
             Hot::TodosInput => {
+                if self.todos_modal.as_ref().map_or(false, |tm| tm.time_focus) {
+                    self.commit_time_buf();
+                }
                 if let Some(tm) = &mut self.todos_modal {
                     tm.focus = true;
                 }
@@ -468,6 +476,15 @@ impl Ui {
                 if let Some(tm) = &mut self.todos_modal {
                     tm.pending = None;
                 }
+            }
+            Hot::TodosTimeChip => {
+                if let Some(tm) = &mut self.todos_modal {
+                    // 进入直接输入模式：预填当前值便于修改
+                    tm.time_buf = tm.pending.map(|(h, m)| format!("{h:02}:{m:02}")).unwrap_or_default();
+                    tm.time_focus = true;
+                    tm.focus = false;
+                }
+                self.acts.push(Act::GrabFocus);
             }
             Hot::TodosAddBtn => self.add_todo_from_input(),
             Hot::AlTodoAdd => {
@@ -521,6 +538,12 @@ impl Ui {
             if !matches!(h, Hot::QwHostInput | Hot::QwKeyInput) && st.qw_focus.is_some() {
                 st.qw_focus = None;
                 self.commit_qw_creds();
+            }
+        }
+        // 待办时刻输入失焦 → 提交
+        if !matches!(h, Hot::TodosTimeChip | Hot::TodoTime(_) | Hot::TodoTimeClear) {
+            if self.todos_modal.as_ref().map_or(false, |tm| tm.time_focus) {
+                self.commit_time_buf();
             }
         }
     }
@@ -587,6 +610,24 @@ impl Ui {
         });
     }
 
+    /// 提交时刻输入缓冲（如 "9:30"）到 pending；无效则保持原值。
+    fn commit_time_buf(&mut self) {
+        if let Some(tm) = &mut self.todos_modal {
+            let b = tm.time_buf.trim().replace('：', ":");
+            if let Some(ci) = b.find(':') {
+                let h = b[..ci].parse::<u8>().ok();
+                let m = b[ci + 1..].parse::<u8>().ok();
+                if let (Some(h), Some(m)) = (h, m) {
+                    if h < 24 && m < 60 {
+                        tm.pending = Some((h, m));
+                    }
+                }
+            }
+            tm.time_buf.clear();
+            tm.time_focus = false;
+        }
+    }
+
     /// 打开待办弹窗：date=Some 当天编辑；None 总览。
     fn open_todos(&mut self, date: Option<Date>) {
         self.close_picker();
@@ -599,6 +640,8 @@ impl Ui {
             input: String::new(),
             focus: date.is_some(),
             pending: None,
+            time_focus: false,
+            time_buf: String::new(),
             anim: a,
         });
         // 弹窗需要键盘输入：请求宿主把前台焦点拉回面板窗口
@@ -798,6 +841,29 @@ impl Ui {
         }
         // 待办弹窗 / 到点提醒的编辑键
         if let Some(tm) = &mut self.todos_modal {
+            // 时刻直接输入模式：只接受数字与冒号
+            if tm.time_focus {
+                match vk {
+                    Self::VK_ESCAPE => {
+                        if let Some(tm) = &mut self.todos_modal {
+                            tm.time_focus = false;
+                            tm.time_buf.clear();
+                        }
+                        return true;
+                    }
+                    Self::VK_RETURN => {
+                        self.commit_time_buf();
+                        return true;
+                    }
+                    Self::VK_BACK => {
+                        if let Some(tm) = &mut self.todos_modal {
+                            tm.time_buf.pop();
+                        }
+                        return true;
+                    }
+                    _ => return true,
+                }
+            }
             if tm.focus {
                 match vk {
                     Self::VK_ESCAPE => {
@@ -927,6 +993,13 @@ impl Ui {
         }
         // 待办输入框
         if let Some(tm) = &mut self.todos_modal {
+            if tm.time_focus {
+                // 时刻缓冲只收数字与冒号，最长 5 字符（HH:MM）
+                if (ch.is_ascii_digit() || ch == ':' || ch == '：') && tm.time_buf.chars().count() < 5 {
+                    tm.time_buf.push(ch);
+                }
+                return;
+            }
             if tm.focus {
                 if tm.input.chars().count() < 80 {
                     tm.input.push(ch);

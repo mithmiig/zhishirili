@@ -410,12 +410,11 @@ unsafe fn attach_all() {
 }
 
 /// 加宽时钟窗口以容纳两行文本。
-/// 关键：时钟是 TrayNotifyWnd 的子窗口，只加宽子窗口会被父窗口裁剪
-/// （实测现象：只剩每行末尾的「圣诞节/冬月十七」可见）。
-/// 因此先把父窗口向左加宽，再把子窗口右对齐铺满；父窗口内左侧的托盘图标会随父窗口整体左移。
-/// explorer 在任务栏重建 / DPI 变化时可能重置宽度，WM_TIMER 每秒比对纠偏。
-/// 注意：这是系统级窗口改动，装好后必须人工验证托盘图标排布是否被遮挡。
+/// 关键：时钟是 TrayNotifyWnd 的子窗口，只加宽子窗口会被父窗口裁剪。
+/// 顺序必须是：先按需把父窗口向左加宽（保持时钟右缘原位置不动），再把子窗口向左扩展。
+/// 两者都要每帧校验（上一版子窗口加宽成功后提前 return，导致父窗口从未被加宽）。
 unsafe fn ensure_clock_width(hwnd: Hwnd) {
+    const SWP: u32 = 0x4 | 0x10; // SWP_NOZORDER | SWP_NOACTIVATE
     let mut wr = Rect::default();
     if GetWindowRect(hwnd, &mut wr) == 0 {
         return;
@@ -424,12 +423,9 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
     if h <= 6 {
         return;
     }
-    let cur = wr.right - wr.left;
-    // 目标宽度随任务栏高度缩放（100% 缩放下 48px 任务栏 → 约 210px，覆盖「11:59:59 星期五 圣诞节」）
+    // 目标宽度随任务栏高度缩放（100% 缩放下 48px 任务栏 → 约 220px）
     let target = ((h as f32) * 4.6).round() as i32;
-    if cur >= target - 2 {
-        return;
-    }
+    let cur = wr.right - wr.left;
     let parent = GetParent(hwnd);
     if parent.is_null() {
         return;
@@ -440,18 +436,21 @@ unsafe fn ensure_clock_width(hwnd: Hwnd) {
     }
     let pw = pr.right - pr.left;
     let ph = pr.bottom - pr.top;
-    // SWP_NOZORDER(0x4) | SWP_NOACTIVATE(0x10)
-    const SWP: u32 = 0x4 | 0x10;
-    // 1) 父窗口向左加宽到能容纳子窗口（右侧留 8px 原边距）
-    let need = target + 8;
-    if pw < need {
-        SetWindowPos(parent, std::ptr::null_mut(), pr.left - (need - pw), pr.top, need, ph, SWP);
-        GetWindowRect(parent, &mut pr);
+    // 1) 父窗口左边界必须覆盖子窗口新左缘（留 4px 边距）
+    let child_new_left = wr.right - target;
+    if pr.left > child_new_left - 4 {
+        let d = pr.left - (child_new_left - 4);
+        // 上限保护：最多加宽 1.6 倍，防止异常坐标把父窗口拉飞
+        if d > 0 && pw + d < pw * 3 {
+            SetWindowPos(parent, std::ptr::null_mut(), pr.left - d, pr.top, pw + d, ph, SWP);
+        }
     }
-    // 2) 子窗口：右缘对齐父窗口右缘、宽度 target，屏幕坐标 → 父窗口客户区坐标
-    let mut np = Point { x: pr.right - target, y: wr.top };
-    MapWindowPoints(std::ptr::null_mut(), parent, &mut np, 1);
-    SetWindowPos(hwnd, std::ptr::null_mut(), np.x, np.y, target, h, SWP);
+    // 2) 子窗口：右缘不动、向左加宽（屏幕坐标 → 父窗口客户区坐标）
+    if cur < target - 2 {
+        let mut np = Point { x: child_new_left, y: wr.top };
+        MapWindowPoints(std::ptr::null_mut(), parent, &mut np, 1);
+        SetWindowPos(hwnd, std::ptr::null_mut(), np.x, np.y, target, h, SWP);
+    }
 }
 
 unsafe fn attach_clock(hwnd: Hwnd) {

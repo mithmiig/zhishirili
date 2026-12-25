@@ -60,8 +60,30 @@ struct Size {
     cy: i32,
 }
 
+#[repr(C)]
+struct WndclassexW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wndproc: usize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    hinstance: *mut c_void,
+    hicon: *mut c_void,
+    hcursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    hicon_sm: *mut c_void,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn CreateWindowExW(ex: u32, cls: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Hwnd, menu: usize, hmod: *mut c_void, param: *mut c_void) -> Hwnd;
+    fn RegisterClassExW(cls: *const WndclassexW) -> u16;
+    fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
+    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+    fn DestroyWindow(hwnd: Hwnd) -> i32;
+    fn LoadCursorW(hmod: *mut c_void, name: *const u16) -> *mut c_void;
     fn CallNextHookEx(hhk: *mut c_void, code: i32, wparam: usize, lparam: isize) -> isize;
     fn CallWindowProcW(prev: *mut c_void, hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn SetWindowsHookExW(idhook: i32, lpfn: *const c_void, hmod: *mut c_void, tid: u32) -> *mut c_void;
@@ -233,6 +255,7 @@ pub extern "system" fn zhishi_clock_install() -> isize {
         if hmod.is_null() {
             return 0;
         }
+        MODULE.store(hmod as isize, Ordering::Relaxed);
         let tray = FindWindowW(CLS_SHELL.as_ptr(), std::ptr::null());
         if tray.is_null() {
             return 0;
@@ -255,6 +278,7 @@ pub extern "system" fn zhishi_clock_install() -> isize {
 #[no_mangle]
 pub extern "system" fn zhishi_clock_uninstall(hk: isize) {
     unsafe {
+        destroy_overlay();
         if hk != 0 {
             UnhookWindowsHookEx(hk as *mut c_void);
         }
@@ -508,6 +532,11 @@ unsafe fn attach_clock(hwnd: Hwnd) {
     CLOCK_GIVEUP.store(0, Ordering::Relaxed);
     *CLOCK_ORIG.lock().unwrap() = None;
     ensure_clock_width(hwnd);
+    // 顶层覆盖窗口：不受 TrayNotifyWnd 198px 宽度裁剪限制，两行大字完整显示
+    let mut cr = Rect::default();
+    if GetWindowRect(hwnd, &mut cr) != 0 {
+        ensure_overlay(&cr);
+    }
     InvalidateRect(hwnd, std::ptr::null(), 1);
     UpdateWindow(hwnd);
 }
@@ -517,6 +546,7 @@ unsafe fn detach_clock(hwnd: Hwnd) {
     if orig == 0 {
         return;
     }
+    destroy_overlay();
     KillTimer(hwnd, TIMER_ID);
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
     RemovePropW(hwnd, PROP_ORIG.as_ptr());
@@ -584,10 +614,24 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
                 // 任务栏主题（深/浅）变化时重绘一次：浅色主题下交回系统原生绘制
                 let light = taskbar_is_light(hwnd) as u32;
                 let prev = LIGHT_STATE.swap(light, Ordering::Relaxed);
+                // 覆盖层跟随重绘与定位（任务栏移动/重建时纠偏）
+                let oh = OVERLAY_HWND.load(Ordering::Relaxed);
+                if oh != 0 {
+                    let mut cr = Rect::default();
+                    if GetWindowRect(hwnd, &mut cr) != 0 {
+                        ensure_overlay(&cr);
+                    }
+                }
                 if prev != 2 && prev != light {
                     InvalidateRect(hwnd, std::ptr::null(), 1);
+                    if oh != 0 {
+                        InvalidateRect(oh as Hwnd, std::ptr::null(), 1);
+                    }
                 } else if key_changed {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if oh != 0 {
+                        InvalidateRect(oh as Hwnd, std::ptr::null(), 1);
+                    }
                 }
                 0
             } else {
@@ -824,7 +868,17 @@ unsafe fn paint_clock(hwnd: Hwnd) {
         FillRect(hdc, &rc, brush);
         DeleteObject(brush);
     }
+    // 顶层覆盖窗口存在时：原生时钟只压黑（文字由覆盖层绘制），避免双重影
+    if OVERLAY_HWND.load(Ordering::Relaxed) != 0 {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    draw_clock_text(hdc, w, h);
+    EndPaint(hwnd, &ps);
+}
 
+/// 两行时钟文字（原生时钟窗口与顶层覆盖窗口共用）。
+unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
     let mut st = SystemTime::default();
     GetLocalTime(&mut st);
     let wd = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
@@ -909,5 +963,119 @@ unsafe fn paint_clock(hwnd: Hwnd) {
         SelectObject(hdc, old_font);
         DeleteObject(font);
     }
-    EndPaint(hwnd, &ps);
+}
+
+// ---------------------------------------------------------------------------
+// 顶层覆盖窗口（学优效日历的宽时钟思路）
+// TrayNotifyWnd 只有 ~198px 且 explorer 拒绝其变宽，子窗口超出父边界会被裁剪。
+// 因此另建一个顶层分层窗口（黑色为透明色键、只占任务栏高度条带），
+// 悬浮绘制两行大字；透明区域点击可穿透到下层图标，文字区域点击弹面板。
+// ---------------------------------------------------------------------------
+
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static MODULE: AtomicIsize = AtomicIsize::new(0);
+static CLASS_OK: AtomicU32 = AtomicU32::new(0);
+static OVERLAY_CLASS: LazyLock<Vec<u16>> = LazyLock::new(|| w("FanCalClockOverlay"));
+
+unsafe extern "system" fn overlay_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PaintStruct = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let mut rc = Rect::default();
+                GetClientRect(hwnd, &mut rc);
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                // 色键色填充 = 全透明，只留文字
+                let brush = CreateSolidBrush(0x0000_0000);
+                if !brush.is_null() {
+                    FillRect(hdc, &rc, brush);
+                    DeleteObject(brush);
+                }
+                if w > 6 && h > 6 {
+                    draw_clock_text(hdc, w, h);
+                }
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            notify_toggle();
+            0
+        }
+        WM_RBUTTONUP => {
+            notify_menu();
+            0
+        }
+        WM_DESTROY => {
+            OVERLAY_HWND.store(0, Ordering::Relaxed);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// 创建（幂等）并把覆盖层摆到时钟位置。clock_rect = TrayClockWClass 屏幕矩形。
+unsafe fn ensure_overlay(clock_rect: &Rect) {
+    let mut oh = OVERLAY_HWND.load(Ordering::Relaxed);
+    if oh == 0 {
+        if CLASS_OK.load(Ordering::Relaxed) == 0 {
+            let cursor = LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16); // IDC_ARROW
+            let wc = WndclassexW {
+                cb_size: std::mem::size_of::<WndclassexW>() as u32,
+                style: 0,
+                lpfn_wndproc: overlay_proc as usize,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                hinstance: MODULE.load(Ordering::Relaxed) as *mut c_void,
+                hicon: std::ptr::null_mut(),
+                hcursor: cursor,
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: OVERLAY_CLASS.as_ptr(),
+                hicon_sm: std::ptr::null_mut(),
+            };
+            if RegisterClassExW(&wc) == 0 {
+                return;
+            }
+            CLASS_OK.store(1, Ordering::Relaxed);
+        }
+        let h = clock_rect.bottom - clock_rect.top;
+        let wdt = (h as f32 * 6.2) as i32;
+        let x = clock_rect.right - wdt;
+        oh = CreateWindowExW(
+            0x0008_0000 /*WS_EX_LAYERED*/ | 0x0000_0008 /*WS_EX_TOPMOST*/ | 0x0000_0080 /*WS_EX_TOOLWINDOW*/,
+            OVERLAY_CLASS.as_ptr(),
+            std::ptr::null(),
+            0x8000_0000 /*WS_POPUP*/,
+            x,
+            clock_rect.top,
+            wdt,
+            h,
+            std::ptr::null_mut(),
+            0,
+            MODULE.load(Ordering::Relaxed) as *mut c_void,
+            std::ptr::null_mut(),
+        ) as isize;
+        if oh == 0 {
+            return;
+        }
+        // 黑色 = 透明；非黑像素可见且可点，透明像素点击穿透
+        SetLayeredWindowAttributes(oh as Hwnd, 0x0000_0000, 0, 0x1 /*LWA_COLORKEY*/);
+        ShowWindow(oh as Hwnd, 4 /*SW_SHOWNOACTIVATE*/);
+        OVERLAY_HWND.store(oh, Ordering::Relaxed);
+    } else {
+        let h = clock_rect.bottom - clock_rect.top;
+        let wdt = (h as f32 * 6.2) as i32;
+        let x = clock_rect.right - wdt;
+        SetWindowPos(oh as Hwnd, 0 as Hwnd, x, clock_rect.top, wdt, h, 0x10 /*SWP_NOACTIVATE*/);
+    }
+}
+
+unsafe fn destroy_overlay() {
+    let oh = OVERLAY_HWND.swap(0, Ordering::Relaxed);
+    if oh != 0 {
+        DestroyWindow(oh as Hwnd);
+    }
 }

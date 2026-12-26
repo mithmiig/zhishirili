@@ -215,6 +215,8 @@ unsafe extern "system" {
     fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
     fn DeleteDC(hdc: *mut c_void) -> i32;
     fn CreateDIBSection(hdc: *mut c_void, bmi: *const BitmapInfo, usage: u32, bits: *mut *mut c_void, sec: *mut c_void, ofs: u32) -> *mut c_void;
+    fn CreateCompatibleBitmap(hdc: *mut c_void, w: i32, h: i32) -> *mut c_void;
+    fn BitBlt(dst: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: *mut c_void, sx: i32, sy: i32, rop: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -980,12 +982,13 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
                 }
                 let mut st = SystemTime::default();
                 GetLocalTime(&mut st);
-                // 紧凑版只显示到分钟：key 不含秒，每分钟才重绘一次，避免每秒重绘闪烁
-                let key = (st.year as i64) * 100_000_000_00
-                    + (st.month as i64) * 1_000_000_00
-                    + (st.day as i64) * 1_000_000
-                    + (st.hour as i64) * 10_000
-                    + (st.minute as i64) * 100;
+                // 第一行带秒：每秒重绘一次（绘制用双缓冲，避免闪烁）
+                let key = (st.year as i64) * 100_000_000_000
+                    + (st.month as i64) * 1_000_000_000
+                    + (st.day as i64) * 10_000_000
+                    + (st.hour as i64) * 100_000
+                    + (st.minute as i64) * 1_000
+                    + (st.second as i64);
                 let key_changed = key != LAST_KEY.load(Ordering::Relaxed);
                 if key_changed {
                     LAST_KEY.store(key, Ordering::Relaxed);
@@ -1256,28 +1259,57 @@ unsafe fn paint_clock(hwnd: Hwnd) {
         dbg_log(&format!("paint_clock: client w={} h={} bg={:06x}", w, h, bg));
     }
     // 必须用不透明底色填充：盖住原生时钟文字（否则会与自绘文字叠成重影）。
-    // 底色用固定深色 navy（不能用 GetPixel 精确采样——那会崩 explorer）。
-    let brush = CreateSolidBrush(bg);
-    if !brush.is_null() {
-        FillRect(hdc, &rc, brush);
-        DeleteObject(brush);
+    // 底色填纯黑，经任务栏毛玻璃混合后与旁边任务栏同色（不能用 GetPixel 采样——那会崩 explorer）。
+    // 双缓冲：先画到内存 DC 再一次性 BitBlt 到窗口，避免带秒每秒重绘时闪烁。
+    let mem_dc = CreateCompatibleDC(hdc);
+    let mem_bmp = if mem_dc.is_null() { std::ptr::null_mut() } else { CreateCompatibleBitmap(hdc, w, h) };
+    if !mem_dc.is_null() && !mem_bmp.is_null() {
+        let old = SelectObject(mem_dc, mem_bmp);
+        let brush = CreateSolidBrush(bg);
+        if !brush.is_null() {
+            FillRect(mem_dc, &rc, brush);
+            DeleteObject(brush);
+        }
+        draw_clock_text(mem_dc, w, h);
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, 0x00CC_0020 /*SRCCOPY*/);
+        SelectObject(mem_dc, old);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+    } else {
+        if !mem_dc.is_null() {
+            DeleteDC(mem_dc);
+        }
+        if !mem_bmp.is_null() {
+            DeleteObject(mem_bmp);
+        }
+        let brush = CreateSolidBrush(bg);
+        if !brush.is_null() {
+            FillRect(hdc, &rc, brush);
+            DeleteObject(brush);
+        }
+        draw_clock_text(hdc, w, h);
     }
-    draw_clock_text(hdc, w, h);
     EndPaint(hwnd, &ps);
 }
 
-/// 两行时钟文字内容（紧凑版，适配 ~73px 原生时钟宽度，保证清晰可读）。
+/// 两行时钟文字内容（同优效日历默认样式）：
+///   第一行：时:分:秒 + 星期全称（如「16:40:05 星期六」）
+///   第二行：公历年月日 + 农历（如「2026年12月26日 冬月十八」）
 fn clock_lines() -> (String, String) {
     let mut st = SystemTime::default();
     unsafe {
         GetLocalTime(&mut st);
     }
-    let wd = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-    let (fest, lunar) = day_texts(st.year as i32, st.month as u32, st.day as u32);
-    // 第一行：时间(到分) + 周几；第二行：节日优先，否则农历（阳历日期在面板里看）。
-    // 精简到两行短文本，才能在 ~73px 原生宽度里用清晰的大字号显示，且不闪烁。
-    let line1 = format!("{:02}:{:02} {}", st.hour, st.minute, wd[(st.dow as usize).min(6)]);
-    let line2 = if fest.is_empty() { lunar } else { fest };
+    let wd = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+    let (_fest, lunar) = day_texts(st.year as i32, st.month as u32, st.day as u32);
+    let line1 = format!(
+        "{:02}:{:02}:{:02} {}",
+        st.hour,
+        st.minute,
+        st.second,
+        wd[(st.dow as usize).min(6)]
+    );
+    let line2 = format!("{}年{}月{}日 {}", st.year, st.month, st.day, lunar);
     (line1, line2)
 }
 

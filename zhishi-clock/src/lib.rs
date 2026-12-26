@@ -174,6 +174,7 @@ unsafe extern "system" {
     fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32;
     fn FillRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
     fn GetParent(hwnd: Hwnd) -> Hwnd;
     fn MapWindowPoints(from: Hwnd, to: Hwnd, pts: *mut Point, n: u32) -> i32;
     fn GetDoubleClickTime() -> u32;
@@ -270,6 +271,26 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const GWLP_WNDPROC: i32 = -4;
 const TIMER_ID: usize = 0x7A69;
 const ATTACH_MSG: u32 = 0x8005; // 与主程序约定的触发附着消息
+/// 自投递消息：把「按文字实测宽度调整时钟窗口」推迟到正常消息循环里做
+/// （不能在钩子回调 WH_CALLWNDPROC 里直接 SetWindowPos，避免重入 explorer 的消息处理）
+const CLOCK_RESIZE_MSG: u32 = 0x0401;
+/// 任务栏内部「问尺寸」消息（动态实测优效日历确认）：
+///   · 发给 TrayClockWClass → 返回 (高 << 16) | 宽；
+///   · 发给 TrayNotifyWnd   → 返回托盘期望尺寸（原值 + 时钟加宽的增量）。
+/// explorer 重新布局托盘时会发它；不按协议回答，explorer 仍按 73px 布局并崩溃(0xc0000409)。
+const CLOCK_QUERY_MSG: u32 = 0x0464;
+const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+const WM_NOTIFY: u32 = 0x004E;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_NOOWNERZORDER: u32 = 0x0200;
+const GWL_STYLE: i32 = -16;
+const GW_HWNDNEXT: u32 = 2;
+const WS_VISIBLE: isize = 0x1000_0000;
+/// 时钟文字左右内边距（像素）
+const CLOCK_PAD: i32 = 4;
 
 // UpdateLayeredWindow 按像素 alpha 用
 const ULW_ALPHA: u32 = 0x0000_0002;
@@ -284,6 +305,29 @@ static HOOK: AtomicIsize = AtomicIsize::new(0);
 static LAST_KEY: AtomicI64 = AtomicI64::new(0);
 /// 上次检测到的任务栏明暗：2 = 未检测，1 = 浅色，0 = 深色
 static LIGHT_STATE: AtomicU32 = AtomicU32::new(2);
+/// 时钟窗口期望的宽/高/字号（按两行文字实测宽度计算）
+static DESIRED_W: AtomicU32 = AtomicU32::new(0);
+static DESIRED_H: AtomicU32 = AtomicU32::new(0);
+static DESIRED_FPX: AtomicU32 = AtomicU32::new(14);
+/// 时钟窗口原生宽度（未接管前 explorer 给的宽度），退出/还原时用
+static CLOCK_ORIG_W: AtomicU32 = AtomicU32::new(0);
+/// explorer 最近一次给时钟窗口的「原始尺寸」（不含我们的加宽）。
+/// TrayNotifyWnd 的 0x464 应答要加上 (期望宽 - 原始宽) 的增量，explorer 才会把托盘撑宽。
+static ORIG_W: AtomicU32 = AtomicU32::new(0);
+static ORIG_H: AtomicU32 = AtomicU32::new(0);
+/// 被我们子类化的 TrayNotifyWnd 窗口
+static NOTIFY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[repr(C)]
+struct WindowPos {
+    hwnd: Hwnd,
+    hwnd_insert_after: Hwnd,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -291,6 +335,8 @@ fn w(s: &str) -> Vec<u16> {
 
 static PROP_ORIG: LazyLock<Vec<u16>> = LazyLock::new(|| w("ZhishiClockOrigProc"));
 static PROP_ON: LazyLock<Vec<u16>> = LazyLock::new(|| w("ZhishiClockOn"));
+static PROP_NOTIFY_ORIG: LazyLock<Vec<u16>> = LazyLock::new(|| w("ZhishiNotifyOrigProc"));
+static PROP_NOTIFY_ON: LazyLock<Vec<u16>> = LazyLock::new(|| w("ZhishiNotifyOn"));
 static CLS_SHELL: LazyLock<Vec<u16>> = LazyLock::new(|| w("Shell_TrayWnd"));
 static CLS_SECONDARY: LazyLock<Vec<u16>> = LazyLock::new(|| w("Shell_SecondaryTrayWnd"));
 static CLS_NOTIFY: LazyLock<Vec<u16>> = LazyLock::new(|| w("TrayNotifyWnd"));
@@ -512,90 +558,166 @@ unsafe fn attach_all() {
     }
 }
 
-/// 加宽时钟窗口以容纳两行文本。
-/// 时钟是 TrayNotifyWnd 的子窗口：先向左加宽父窗口，再把子窗口向左扩展（右缘不动）。
-/// 安全策略：每一步都校验结果，父窗口不配合或子窗口被推出可视区时，
-/// 恢复原始几何并放弃加宽（保持原生宽度，时间开头可见，绝不出现整块空白）。
-static CLOCK_ORIG: std::sync::Mutex<Option<(Rect, Rect)>> = std::sync::Mutex::new(None);
-/// 0=尝试加宽；1=已放弃（保持原生几何）
-static CLOCK_GIVEUP: AtomicU32 = AtomicU32::new(0);
+// ---------------------------------------------------------------------------
+// 时钟窗口宽度自适应（参照优效日历 SystemClockHook 的动态实测结论）
+//   · 动态观察优效日历启用时钟后的任务栏：TrayClockWClass 被加宽到 157px，
+//     父窗口 TrayNotifyWnd 随之从 198 扩到 281，^ 按钮与 SysPager 图标自动左移、不遮不挡，
+//     explorer 保持稳定不崩。它那边只是 SetWindowPos(clock, NULL, 0,0,宽,高,
+//     SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER) —— 只改时钟窗口自己的尺寸，
+//     不移动窗口、不碰父窗口，剩下的重排是 explorer 自己做的。
+//   · 因此这里照做：实测文字宽度 → 只改时钟窗口自身的宽高。
+// ---------------------------------------------------------------------------
 
-unsafe fn ensure_clock_width(hwnd: Hwnd) {
-    // 临时停用加宽：不再每秒 SetWindowPos 与 explorer 抢布局，单独测试子类化绘制能否上屏
-    if true {
-        return;
+/// 用桌面 DC 实测当前两行文本在指定字号下的最大像素宽度（纯测量）。
+unsafe fn measure_clock_text_width(fpx: i32) -> i32 {
+    let (line1, line2) = clock_lines();
+    let w1: Vec<u16> = line1.encode_utf16().collect();
+    let w2: Vec<u16> = line2.encode_utf16().collect();
+    let sdc = GetDC(std::ptr::null_mut());
+    if sdc.is_null() {
+        return 0;
     }
-    const SWP: u32 = 0x4 | 0x10; // SWP_NOZORDER | SWP_NOACTIVATE
-    if CLOCK_GIVEUP.load(Ordering::Relaxed) != 0 {
+    let font = CreateFontW(-fpx, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, FACE.as_ptr());
+    if font.is_null() {
+        ReleaseDC(std::ptr::null_mut(), sdc);
+        return 0;
+    }
+    let old = SelectObject(sdc, font);
+    let mut s1 = Size::default();
+    let mut s2 = Size::default();
+    GetTextExtentPoint32W(sdc, w1.as_ptr(), w1.len() as i32, &mut s1);
+    GetTextExtentPoint32W(sdc, w2.as_ptr(), w2.len() as i32, &mut s2);
+    SelectObject(sdc, old);
+    DeleteObject(font);
+    ReleaseDC(std::ptr::null_mut(), sdc);
+    s1.cx.max(s2.cx)
+}
+
+/// 计算时钟窗口的目标 (宽, 高, 字号)：字号从「两行刚好占满任务栏高度」起步，
+/// 宽度 = 文字实测宽度 + 左右内边距。
+unsafe fn calc_clock_layout(hwnd: Hwnd) -> (i32, i32, i32) {
+    let mut wr = Rect::default();
+    if GetWindowRect(hwnd, &mut wr) == 0 {
+        return (0, 0, 14);
+    }
+    let h = wr.bottom - wr.top;
+    if h <= 6 {
+        return (0, 0, 14);
+    }
+    let mut fpx = ((h as f32) * 0.42).floor() as i32;
+    if fpx < 8 {
+        fpx = 8;
+    }
+    loop {
+        let tw = measure_clock_text_width(fpx);
+        if tw <= 0 {
+            // 测量失败：保持现状
+            return (wr.right - wr.left, h, fpx);
+        }
+        let want = tw + CLOCK_PAD * 2;
+        if want <= 480 || fpx <= 9 {
+            return (want.max(73).min(480), h, fpx);
+        }
+        fpx -= 1;
+    }
+}
+
+/// 幂等地按文字实测宽度调整时钟窗口的宽高。
+/// 照抄优效日历 UpdateClockSize 的完整三连：
+///   ① 让任务栏（Shell_TrayWnd）重排：InvalidateRect + SendMessage(WM_SIZE)
+///      → explorer 重排时会发 0x464 问 TrayNotifyWnd / TrayClockWClass 要尺寸，
+///        由 notify_wndproc / clock_wndproc 按协议回答（含加宽增量），
+///        explorer 才会把 TrayNotifyWnd 撑宽、把 ^ 按钮和 SysPager 图标左移；
+///   ② 再 SetWindowPos 把时钟窗口自身调到目标宽高（SWP_NOMOVE，不碰位置/父窗口）。
+unsafe fn ensure_clock_size(hwnd: Hwnd) {
+    if is_win11() {
         return;
     }
     let mut wr = Rect::default();
     if GetWindowRect(hwnd, &mut wr) == 0 {
         return;
     }
-    let h = wr.bottom - wr.top;
-    if h <= 6 {
+    if wr.bottom - wr.top <= 6 {
         return;
     }
-    // 目标宽度随任务栏高度缩放（更宽 → 字号可以更大）
-    let target = ((h as f32) * 6.2).round() as i32;
-    let parent = GetParent(hwnd);
-    if parent.is_null() {
+    if CLOCK_ORIG_W.load(Ordering::Relaxed) == 0 {
+        CLOCK_ORIG_W.store((wr.right - wr.left) as u32, Ordering::Relaxed);
+    }
+    if ORIG_W.load(Ordering::Relaxed) == 0 {
+        ORIG_W.store(CLOCK_ORIG_W.load(Ordering::Relaxed), Ordering::Relaxed);
+        ORIG_H.store((wr.bottom - wr.top) as u32, Ordering::Relaxed);
+    }
+    if taskbar_is_light(hwnd) {
+        // 浅色任务栏交回系统原生绘制：保持原生宽度
+        DESIRED_W.store(0, Ordering::Relaxed);
         return;
     }
-    let mut pr = Rect::default();
-    if GetWindowRect(parent, &mut pr) == 0 {
+    let (w, h, fpx) = calc_clock_layout(hwnd);
+    if w <= 0 || h <= 0 {
         return;
     }
-    // 记录原始几何（首次）
-    {
-        let mut guard = CLOCK_ORIG.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some((wr, pr));
-        }
-    }
-    let cur = wr.right - wr.left;
-    let child_new_left = wr.right - target;
-    let parent_ok = pr.left <= child_new_left - 4;
-    let child_ok = cur >= target - 2;
-    if parent_ok && child_ok {
+    DESIRED_W.store(w as u32, Ordering::Relaxed);
+    DESIRED_H.store(h as u32, Ordering::Relaxed);
+    DESIRED_FPX.store(fpx as u32, Ordering::Relaxed);
+    if (wr.right - wr.left) == w && (wr.bottom - wr.top) == h {
         return; // 已达标
     }
-    let pw = pr.right - pr.left;
-    let ph = pr.bottom - pr.top;
-    // 1) 父窗口加宽（带范围保护）
-    if !parent_ok {
-        let d = pr.left - (child_new_left - 4);
-        if d <= 0 || d > 320 || pw + d > pw * 3 {
-            CLOCK_GIVEUP.store(1, Ordering::Relaxed);
+    dbg_log(&format!(
+        "ensure_clock_size: {}x{} -> {}x{} fpx={} orig={}x{}",
+        wr.right - wr.left,
+        wr.bottom - wr.top,
+        w,
+        h,
+        fpx,
+        ORIG_W.load(Ordering::Relaxed),
+        ORIG_H.load(Ordering::Relaxed)
+    ));
+    let notify = GetParent(hwnd); // TrayNotifyWnd
+    let tray = if notify.is_null() { notify } else { GetParent(notify) }; // Shell_TrayWnd
+    if !tray.is_null() {
+        InvalidateRect(tray, std::ptr::null(), 1);
+        SendMessageW(tray, 0x0005 /*WM_SIZE*/, 0, 0);
+    }
+    SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        w,
+        h,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+    );
+}
+
+/// 子类化 TrayNotifyWnd（托盘容器）：响应 0x464 尺寸询问 + 重排时钟右侧兄弟窗口。
+unsafe fn attach_notify(notify: Hwnd) {
+    if notify.is_null() {
+        return;
+    }
+    if GetPropW(notify, PROP_NOTIFY_ON.as_ptr()).is_null() {
+        let orig = GetWindowLongPtrW(notify, GWLP_WNDPROC);
+        if orig == 0 {
             return;
         }
-        SetWindowPos(parent, std::ptr::null_mut(), pr.left - d, pr.top, pw + d, ph, SWP);
-        GetWindowRect(parent, &mut pr);
-        if pr.left > child_new_left - 4 {
-            // explorer 拒绝了父窗口调整：不动子窗口，保持原生避免空白
-            CLOCK_GIVEUP.store(1, Ordering::Relaxed);
-            return;
-        }
+        SetPropW(notify, PROP_NOTIFY_ORIG.as_ptr(), orig as *mut c_void);
+        SetPropW(notify, PROP_NOTIFY_ON.as_ptr(), 1 as *mut c_void);
+        SetWindowLongPtrW(notify, GWLP_WNDPROC, notify_wndproc as usize as isize);
+        dbg_log(&format!("attach_notify hwnd={:p} orig={:#x}", notify, orig));
     }
-    // 2) 子窗口加宽并校验与父窗口的相交性
-    if !child_ok {
-        let mut np = Point { x: child_new_left, y: wr.top };
-        MapWindowPoints(std::ptr::null_mut(), parent, &mut np, 1);
-        SetWindowPos(hwnd, std::ptr::null_mut(), np.x, np.y, target, h, SWP);
-        let mut nr = Rect::default();
-        GetWindowRect(hwnd, &mut nr);
-        let overlap = nr.right > pr.left && nr.left < pr.right && nr.bottom > pr.top && nr.top < pr.bottom;
-        let sane = nr.right - nr.left >= target - 4 && nr.top >= pr.top - 4 && nr.bottom <= pr.bottom + 4;
-        if !overlap || !sane {
-            // 结果异常：恢复原始几何并放弃
-            let orig = CLOCK_ORIG.lock().unwrap().map(|(c, _)| c).unwrap_or(nr);
-            let mut op = Point { x: orig.left, y: orig.top };
-            MapWindowPoints(std::ptr::null_mut(), parent, &mut op, 1);
-            SetWindowPos(hwnd, std::ptr::null_mut(), op.x, op.y, orig.right - orig.left, orig.bottom - orig.top, SWP);
-            CLOCK_GIVEUP.store(1, Ordering::Relaxed);
-        }
+    NOTIFY_HWND.store(notify as isize, Ordering::Relaxed);
+}
+
+unsafe fn detach_notify() {
+    let n = NOTIFY_HWND.swap(0, Ordering::Relaxed) as Hwnd;
+    if n.is_null() {
+        return;
     }
+    let orig = GetPropW(n, PROP_NOTIFY_ORIG.as_ptr()) as isize;
+    if orig != 0 {
+        SetWindowLongPtrW(n, GWLP_WNDPROC, orig);
+    }
+    RemovePropW(n, PROP_NOTIFY_ORIG.as_ptr());
+    RemovePropW(n, PROP_NOTIFY_ON.as_ptr());
 }
 
 unsafe fn attach_clock(hwnd: Hwnd) {
@@ -613,16 +735,14 @@ unsafe fn attach_clock(hwnd: Hwnd) {
     SetTimer(hwnd, TIMER_ID, 1000, 0);
     LAST_KEY.store(0, Ordering::Relaxed);
     LIGHT_STATE.store(2, Ordering::Relaxed);
-    // 新附着：重置加宽状态并重试（任务栏可能已重建）
-    CLOCK_GIVEUP.store(0, Ordering::Relaxed);
-    *CLOCK_ORIG.lock().unwrap() = None;
-    ensure_clock_width(hwnd);
-    // 顶层覆盖窗口：不受 TrayNotifyWnd 198px 宽度裁剪限制，两行大字完整显示
-    let mut cr = Rect::default();
-    if GetWindowRect(hwnd, &mut cr) != 0 {
-        dbg_log(&format!("attach_clock: clock rect=({},{})-({},{})", cr.left, cr.top, cr.right, cr.bottom));
-        ensure_overlay(hwnd, &cr);
-    }
+    // 新附着：重置几何缓存；调整宽度必须延后到消息循环里做（钩子回调里不能同步 SetWindowPos）
+    CLOCK_ORIG_W.store(0, Ordering::Relaxed);
+    DESIRED_W.store(0, Ordering::Relaxed);
+    DESIRED_H.store(0, Ordering::Relaxed);
+    ORIG_W.store(0, Ordering::Relaxed);
+    ORIG_H.store(0, Ordering::Relaxed);
+    attach_notify(GetParent(hwnd));
+    PostMessageW(hwnd, CLOCK_RESIZE_MSG, 0, 0);
     InvalidateRect(hwnd, std::ptr::null(), 1);
     UpdateWindow(hwnd);
 }
@@ -639,8 +759,136 @@ unsafe fn detach_clock(hwnd: Hwnd) {
     RemovePropW(hwnd, PROP_ON.as_ptr());
     LAST_KEY.store(0, Ordering::Relaxed);
     LIGHT_STATE.store(2, Ordering::Relaxed);
+    // 还原原生宽度（退出后交还系统）
+    let ow = CLOCK_ORIG_W.load(Ordering::Relaxed) as i32;
+    let want_before = DESIRED_W.load(Ordering::Relaxed) as i32;
+    DESIRED_W.store(0, Ordering::Relaxed);
+    DESIRED_H.store(0, Ordering::Relaxed);
+    ORIG_W.store(0, Ordering::Relaxed);
+    ORIG_H.store(0, Ordering::Relaxed);
+    if ow > 0 && want_before != 0 && !is_win11() {
+        let mut wr = Rect::default();
+        if GetWindowRect(hwnd, &mut wr) != 0 && (wr.right - wr.left) != ow {
+            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, ow, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        // 通知托盘重排回原生宽度
+        let notify = GetParent(hwnd);
+        let tray = if notify.is_null() { notify } else { GetParent(notify) };
+        if !tray.is_null() {
+            SendMessageW(tray, 0x0005 /*WM_SIZE*/, 0, 0);
+        }
+    }
+    detach_notify();
+    CLOCK_ORIG_W.store(0, Ordering::Relaxed);
     // 让时钟恢复系统绘制（只在返回后由消息循环异步重绘，避免在原窗口过程帧内同步重入绘制）
     InvalidateRect(hwnd, std::ptr::null(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// TrayNotifyWnd 子类过程（照抄优效日历 0x18001aa30）
+//   · 0x464：先让 explorer 原窗口过程算原生应答，再把 low 字(水平任务栏的宽)
+//            加上 (期望宽 - 原始宽) 的增量 → explorer 把 TrayNotifyWnd 撑宽；
+//   · WM_NOTIFY 且 NMHDR.code == -902(0xFFFFFC7A)：explorer 重排托盘后，
+//            把时钟右侧的兄弟窗口（铃铛等）从时钟右缘起依次摆开。
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn notify_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    let orig = GetPropW(hwnd, PROP_NOTIFY_ORIG.as_ptr()) as isize;
+    if orig == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let call_orig = |m: u32, wp: usize, lp: isize| -> isize {
+        CallWindowProcW(orig as *mut c_void, hwnd, m, wp, lp)
+    };
+    if msg == CLOCK_QUERY_MSG {
+        let dw = DESIRED_W.load(Ordering::Relaxed) as i32;
+        let dh = DESIRED_H.load(Ordering::Relaxed) as i32;
+        if dw > 0 && dh > 0 && !is_win11() {
+            let res = call_orig(msg, wparam, lparam);
+            let mut low = (res & 0xFFFF) as i32;
+            let mut high = ((res >> 16) & 0xFFFF) as i32;
+            let ow = ORIG_W.load(Ordering::Relaxed) as i32;
+            let oh = ORIG_H.load(Ordering::Relaxed) as i32;
+            let ow = if ow > 0 { ow } else { CLOCK_ORIG_W.load(Ordering::Relaxed) as i32 };
+            let oh = if oh > 0 { oh } else { dh };
+            if low > high {
+                low += dw - ow;
+            } else {
+                high += dh - oh;
+            }
+            return (((high & 0xFFFF) as isize) << 16) | ((low & 0xFFFF) as isize);
+        }
+        return call_orig(msg, wparam, lparam);
+    }
+    if msg == WM_NOTIFY && lparam != 0 {
+        let code = *((lparam + 0x10) as *const i32);
+        let res = call_orig(msg, wparam, lparam);
+        if code == -902 && !is_win11() {
+            reposition_tray_siblings(hwnd);
+        }
+        return res;
+    }
+    call_orig(msg, wparam, lparam)
+}
+
+fn contains_u16(hay: &[u16], needle: &[u16]) -> bool {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=(hay.len() - needle.len()) {
+        if &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+    }
+    false
+}
+
+/// 时钟右侧的兄弟窗口（铃铛 TrayButton、显示桌面按钮等）从时钟右缘起依次摆开（不动 HwTrayWnd）。
+unsafe fn reposition_tray_siblings(notify: Hwnd) {
+    let clock = FindWindowExW(notify, std::ptr::null_mut(), CLS_CLOCK.as_ptr(), std::ptr::null());
+    if clock.is_null() {
+        return;
+    }
+    let mut cr = Rect::default();
+    if GetClientRect(clock, &mut cr) == 0 {
+        return;
+    }
+    let cw = cr.right;
+    let ch = cr.bottom;
+    if cw <= 0 || ch <= 0 {
+        return;
+    }
+    let mut pt = Point { x: cr.left, y: cr.top };
+    MapWindowPoints(clock, notify, &mut pt, 1);
+    let horizontal = cw >= ch;
+    let base = if horizontal { pt.x } else { pt.y };
+    let mut start = if horizontal { pt.x + cw } else { pt.y + ch };
+    let hwtray: [u16; 8] = ['H' as u16, 'w' as u16, 'T' as u16, 'r' as u16, 'a' as u16, 'y' as u16, 'W' as u16, 'n' as u16];
+    let mut sib = GetWindow(clock, GW_HWNDNEXT);
+    while !sib.is_null() {
+        let mut sr = Rect::default();
+        if GetClientRect(sib, &mut sr) != 0 {
+            let sw = sr.right;
+            let sh = sr.bottom;
+            let mut sp = Point { x: sr.left, y: sr.top };
+            MapWindowPoints(sib, notify, &mut sp, 1);
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(sib, buf.as_mut_ptr(), 64);
+            let name = if n > 0 { &buf[..n as usize] } else { &buf[..0] };
+            if !contains_u16(name, &hwtray) {
+                if horizontal {
+                    if sp.x >= base {
+                        SetWindowPos(sib, std::ptr::null_mut(), start, sp.y, 0, 0, 0x0015 /*NOSIZE|NOZORDER|NOACTIVATE*/);
+                        start += sw;
+                    }
+                } else if sp.y >= base {
+                    SetWindowPos(sib, std::ptr::null_mut(), sp.x, start, 0, 0, 0x0015 /*NOSIZE|NOZORDER|NOACTIVATE*/);
+                    start += sh;
+                }
+            }
+        }
+        sib = GetWindow(sib, GW_HWNDNEXT);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -648,11 +896,6 @@ unsafe fn detach_clock(hwnd: Hwnd) {
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
-    static CW_LOGGED: AtomicU32 = AtomicU32::new(0);
-    if (msg == 0x000F || msg == 0x0113) && CW_LOGGED.load(Ordering::Relaxed) < 16 {
-        CW_LOGGED.fetch_add(1, Ordering::Relaxed);
-        dbg_log(&format!("clock_wndproc msg={:#x} (F=PAINT 113=TIMER) wparam={:#x}", msg, wparam));
-    }
     let orig = GetPropW(hwnd, PROP_ORIG.as_ptr()) as isize;
     if orig == 0 {
         dbg_log("clock_wndproc: orig=0 (not subclassed)");
@@ -682,6 +925,50 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
         return 0;
     }
     match msg {
+        // 自投递：在正常消息循环里按文字实测宽度调整时钟窗口（钩子回调里不能同步 SetWindowPos）
+        CLOCK_RESIZE_MSG => {
+            ensure_clock_size(hwnd);
+            0
+        }
+        // explorer 问时钟窗口「想要多大」：返回 (高 << 16) | 宽（同优效日历）
+        CLOCK_QUERY_MSG => {
+            let dw = DESIRED_W.load(Ordering::Relaxed) as isize;
+            let dh = DESIRED_H.load(Ordering::Relaxed) as isize;
+            if dw > 0 && dh > 0 && !is_win11() {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                if (style & WS_VISIBLE) != 0 {
+                    return (dh << 16) | dw;
+                }
+                return 0;
+            }
+            call_orig(msg, wparam, lparam)
+        }
+        // explorer 想改时钟窗口尺寸时：记下它给的「原始尺寸」，并把尺寸钉回我们的目标宽高
+        WM_WINDOWPOSCHANGING => {
+            let dw = DESIRED_W.load(Ordering::Relaxed) as i32;
+            let dh = DESIRED_H.load(Ordering::Relaxed) as i32;
+            if dw > 0 && dh > 0 && !is_win11() && lparam != 0 {
+                let wp = &mut *(lparam as *mut WindowPos);
+                if (wp.flags & (SWP_NOSIZE | SWP_NOMOVE)) != 0 {
+                    return 0;
+                }
+                if wp.cx > 0 && wp.cx != dw {
+                    ORIG_W.store(wp.cx as u32, Ordering::Relaxed);
+                }
+                if wp.cy > 0 && wp.cy != dh {
+                    ORIG_H.store(wp.cy as u32, Ordering::Relaxed);
+                }
+                if wp.x >= wp.y {
+                    // 横向任务栏
+                    wp.cx = dw;
+                    wp.cy = dh;
+                } else {
+                    wp.cy = dh;
+                }
+                return 0;
+            }
+            call_orig(msg, wparam, lparam)
+        }
         WM_TIMER => {
             if wparam == TIMER_ID {
                 if is_win11() {
@@ -700,18 +987,15 @@ unsafe extern "system" fn clock_wndproc(hwnd: Hwnd, msg: u32, wparam: usize, lpa
                 if key_changed {
                     LAST_KEY.store(key, Ordering::Relaxed);
                 }
-                // 宽度可能被 explorer 重置（任务栏重建/缩放），每秒纠偏
-                ensure_clock_width(hwnd);
+                // 尺寸纠偏：万一 explorer 把时钟改回原生宽度，就再按实测宽度调一次
+                let want = DESIRED_W.load(Ordering::Relaxed) as i32;
+                let mut wr = Rect::default();
+                if want > 0 && GetWindowRect(hwnd, &mut wr) != 0 && (wr.right - wr.left) != want {
+                    ensure_clock_size(hwnd);
+                }
                 // 任务栏主题（深/浅）变化时重绘一次：浅色主题下交回系统原生绘制
                 let light = taskbar_is_light(hwnd) as u32;
                 let prev = LIGHT_STATE.swap(light, Ordering::Relaxed);
-                // 覆盖层跟随重定位并重绘（任务栏移动/重建/秒数变化时纠偏）。
-                // ensure_overlay 内部会调 overlay_redraw，秒数即时刷新；不再 InvalidateRect 覆盖层
-                // （分层窗口靠 UpdateLayeredWindow 驱动内容，InvalidateRect 会让它黑一帧）。
-                let mut cr = Rect::default();
-                if GetWindowRect(hwnd, &mut cr) != 0 {
-                    ensure_overlay(hwnd, &cr);
-                }
                 if prev != 2 && prev != light {
                     InvalidateRect(hwnd, std::ptr::null(), 1);
                 } else if key_changed {
@@ -992,86 +1276,40 @@ fn clock_lines() -> (String, String) {
 }
 
 /// 两行时钟文字（原生时钟窗口用，ClearType 实心背景）。
+/// 字号取 calc_clock_layout 选好并存进 DESIRED_FPX 的值（窗口宽度已按该字号的实测文字宽扩好）。
 unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
     let (line1, line2) = clock_lines();
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
 
-    // 字号自适应：从「两行刚好占满任务栏高度」的大字号起步，宽度放不下才逐级缩小。
-    // （此前只从 36% 高度起步且不会放大，窗口加宽后字号白白浪费）
-    let pad = (w / 28).max(2);
-    let max_w = w - pad * 2;
-    let mut fpx = ((h as f32) * 0.42).floor() as i32;
-    if fpx < 8 {
-        fpx = 8;
+    let fpx = {
+        let v = DESIRED_FPX.load(Ordering::Relaxed) as i32;
+        if v >= 8 { v } else { 14 }
+    };
+    let pad = CLOCK_PAD;
+    let font = CreateFontW(-fpx, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, FACE.as_ptr());
+    if font.is_null() {
+        return;
     }
-    let mut font: *mut c_void = std::ptr::null_mut();
-    let mut old_font: *mut c_void = std::ptr::null_mut();
-    for _ in 0..12 {
-        let f = CreateFontW(
-            -fpx,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1, // DEFAULT_CHARSET
-            0,
-            0,
-            5, // CLEARTYPE_QUALITY
-            0,
-            FACE.as_ptr(),
-        );
-        if f.is_null() {
-            break;
-        }
-        old_font = SelectObject(hdc, f);
-        let mut s1 = Size::default();
-        let mut s2 = Size::default();
-        GetTextExtentPoint32W(hdc, w1.as_ptr(), w1.len() as i32, &mut s1);
-        GetTextExtentPoint32W(hdc, w2.as_ptr(), w2.len() as i32, &mut s2);
-        if s1.cx.max(s2.cx) <= max_w || fpx <= 8 {
-            font = f;
-            break;
-        }
-        SelectObject(hdc, old_font);
-        DeleteObject(f);
-        old_font = std::ptr::null_mut();
-        fpx -= 1;
+    let old_font = SelectObject(hdc, font);
+    SetBkMode(hdc, 1 /*TRANSPARENT*/);
+    SetTextColor(hdc, 0x00FF_FFFF);
+    let lh = ((fpx as f32) * 1.18).round() as i32;
+    let total = lh * 2;
+    let top = (h - total) / 2;
+    static DT_LOGGED: AtomicU32 = AtomicU32::new(0);
+    if DT_LOGGED.load(Ordering::Relaxed) < 3 {
+        DT_LOGGED.fetch_add(1, Ordering::Relaxed);
+        dbg_log(&format!("draw_clock_text: w={} fpx={} line1=[{}] line2=[{}]", w, fpx, line1, line2));
     }
-
-    if !font.is_null() {
-        SetBkMode(hdc, 1 /*TRANSPARENT*/);
-        SetTextColor(hdc, 0x00FF_FFFF);
-        let lh = ((fpx as f32) * 1.18).round() as i32;
-        let total = lh * 2;
-        let top = (h - total) / 2;
-        static DT_LOGGED: AtomicU32 = AtomicU32::new(0);
-        if DT_LOGGED.load(Ordering::Relaxed) < 3 {
-            DT_LOGGED.fetch_add(1, Ordering::Relaxed);
-            dbg_log(&format!("draw_clock_text: w={} fpx={} line1=[{}] line2=[{}]", w, fpx, line1, line2));
-        }
-        // 目标效果图为左对齐排版
-        let mut r1 = Rect {
-            left: pad,
-            top,
-            right: w - pad,
-            bottom: top + lh,
-        };
-        let mut r2 = Rect {
-            left: pad,
-            top: top + lh,
-            right: w - pad,
-            bottom: top + total,
-        };
-        let flags = 0x0000 /*DT_LEFT*/ | 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
-        DrawTextW(hdc, w1.as_ptr(), w1.len() as i32, &mut r1, flags);
-        DrawTextW(hdc, w2.as_ptr(), w2.len() as i32, &mut r2, flags);
-        SelectObject(hdc, old_font);
-        DeleteObject(font);
-    }
+    // 目标效果图为左对齐排版
+    let mut r1 = Rect { left: pad, top, right: w - pad, bottom: top + lh };
+    let mut r2 = Rect { left: pad, top: top + lh, right: w - pad, bottom: top + total };
+    let flags = 0x0000 /*DT_LEFT*/ | 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
+    DrawTextW(hdc, w1.as_ptr(), w1.len() as i32, &mut r1, flags);
+    DrawTextW(hdc, w2.as_ptr(), w2.len() as i32, &mut r2, flags);
+    SelectObject(hdc, old_font);
+    DeleteObject(font);
 }
 
 // ---------------------------------------------------------------------------

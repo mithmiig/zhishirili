@@ -1,6 +1,6 @@
 [package]
 name = "zhishi-clock"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2021"
 description = "凡日历的任务栏时钟注入模块（被主程序加载）"
 authors = ["mithmiig"]

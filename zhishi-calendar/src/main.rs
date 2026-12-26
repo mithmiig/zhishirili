@@ -836,7 +836,7 @@ struct App {
     seq_search: u64,
     last_fetch: Option<Instant>,
     wx_loading: bool,
-    /// 节假日自动拉取：是否正在拉取 / 上次尝试时间（10~12 月缺下一年数据时每小时重试一次）
+    /// 节假日自动拉取：是否正在拉取 / 上次尝试时间（10~12 月缺下一年数据时每天重试一次）
     holiday_fetching: bool,
     last_holiday_try: Option<Instant>,
 
@@ -1114,7 +1114,7 @@ impl App {
     }
 
     /// 每年 10~12 月（国务院通常在这时发布下一年放假通知）：
-    /// 若本地节假日数据还没覆盖到下一年，就每 1 小时自动重试一次拉取，直到成功写入为止。
+    /// 若本地节假日数据还没覆盖到下一年，就每天自动重试一次拉取，直到成功写入为止。
     fn maybe_holiday_refresh(&mut self) {
         if self.mock_mode || self.holiday_fetching || std::env::var("ZHISHI_NO_HOLIDAY").is_ok() {
             return;
@@ -1125,7 +1125,7 @@ impl App {
         if !holiday::needs_next_year(self.ui.today.y) {
             return;
         }
-        if self.last_holiday_try.is_some_and(|t| t.elapsed().as_secs() < 3600) {
+        if self.last_holiday_try.is_some_and(|t| t.elapsed().as_secs() < 86_400) {
             return;
         }
         self.request_holiday_check();
@@ -2452,7 +2452,7 @@ fn run() -> windows_canvas::Result<()> {
                 let city = a.city.clone();
                 a.request_wx(city);
             }
-            // 每年 10~12 月：节假日数据缺下一年时自动每小时重试拉取，直到成功
+            // 每年 10~12 月：节假日数据缺下一年时自动每天重试拉取，直到成功
             a.maybe_holiday_refresh();
         }
 

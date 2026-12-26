@@ -575,7 +575,7 @@ unsafe fn attach_all() {
 
 /// 用桌面 DC 实测当前两行文本在指定字号下的最大像素宽度（纯测量）。
 unsafe fn measure_clock_text_width(fpx: i32) -> i32 {
-    let (line1, line2) = clock_lines();
+    let (line1, line2, _) = clock_lines();
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
     let sdc = GetDC(std::ptr::null_mut());
@@ -609,8 +609,9 @@ unsafe fn calc_clock_layout(hwnd: Hwnd) -> (i32, i32, i32) {
     if h <= 6 {
         return (0, 0, 14);
     }
-    // 字号系数 0.35：40px 高任务栏 → 14px 字（原 0.42 → 16px，用户觉得偏大，调小更和谐）
-    let mut fpx = ((h as f32) * 0.35).floor() as i32;
+    // 字号系数 0.30：40px 高任务栏 → 12px 字，与优效日历一致（其 config 为 9pt，96DPI 下 = 12px，
+    // 实测其截图：第一行墨迹宽 84px、第二行 143px，恰好等于本机 12px 微软雅黑的 88/144 步进宽）
+    let mut fpx = ((h as f32) * 0.30).floor() as i32;
     if fpx < 8 {
         fpx = 8;
     }
@@ -1294,36 +1295,39 @@ unsafe fn paint_clock(hwnd: Hwnd) {
 }
 
 /// 两行时钟文字内容（同优效日历默认样式）：
-///   第一行：时:分:秒 + 星期全称（如「16:40:05 星期六」）
+///   第一行：时:分:秒 + 星期全称（有节日/节气时拼在行尾，如「16:40:05 星期六 圣诞节」）
 ///   第二行：公历年月日 + 农历（如「2026年12月26日 冬月十八」）
-fn clock_lines() -> (String, String) {
+/// 第三项 has_fest：第一行是否带节日；无节日时第一行按优效日历的做法居中显示。
+fn clock_lines() -> (String, String, bool) {
     let mut st = SystemTime::default();
     unsafe {
         GetLocalTime(&mut st);
     }
     let wd = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
-    let (_fest, lunar) = day_texts(st.year as i32, st.month as u32, st.day as u32);
-    let line1 = format!(
+    let (fest, lunar) = day_texts(st.year as i32, st.month as u32, st.day as u32);
+    let base = format!(
         "{:02}:{:02}:{:02} {}",
         st.hour,
         st.minute,
         st.second,
         wd[(st.dow as usize).min(6)]
     );
+    let has_fest = !fest.is_empty();
+    let line1 = if has_fest { format!("{} {}", base, fest) } else { base };
     let line2 = format!("{}年{}月{}日 {}", st.year, st.month, st.day, lunar);
-    (line1, line2)
+    (line1, line2, has_fest)
 }
 
 /// 两行时钟文字（原生时钟窗口用，ClearType 实心背景）。
 /// 字号取 calc_clock_layout 选好并存进 DESIRED_FPX 的值（窗口宽度已按该字号的实测文字宽扩好）。
 unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
-    let (line1, line2) = clock_lines();
+    let (line1, line2, has_fest) = clock_lines();
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
 
     let fpx = {
         let v = DESIRED_FPX.load(Ordering::Relaxed) as i32;
-        if v >= 8 { v } else { 14 }
+        if v >= 8 { v } else { 12 }
     };
     let pad = CLOCK_PAD;
     let font = CreateFontW(-fpx, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, FACE.as_ptr());
@@ -1333,7 +1337,8 @@ unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
     let old_font = SelectObject(hdc, font);
     SetBkMode(hdc, 1 /*TRANSPARENT*/);
     SetTextColor(hdc, 0x00FF_FFFF);
-    let lh = ((fpx as f32) * 1.18).round() as i32;
+    // 行高取任务栏高度的一半（同优效日历：40px 任务栏 = 两行各 20px，文字在各自 20px 内垂直居中）
+    let lh = (h / 2).max(1);
     let total = lh * 2;
     let top = (h - total) / 2;
     static DT_LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -1341,12 +1346,19 @@ unsafe fn draw_clock_text(hdc: *mut c_void, w: i32, h: i32) {
         DT_LOGGED.fetch_add(1, Ordering::Relaxed);
         dbg_log(&format!("draw_clock_text: w={} fpx={} line1=[{}] line2=[{}]", w, fpx, line1, line2));
     }
-    // 目标效果图为左对齐排版
-    let mut r1 = Rect { left: pad, top, right: w - pad, bottom: top + lh };
+    // 第一行：无节日时整行居中（同优效日历）；带节日时左对齐
+    let base_flags = 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
+    let mut r1 = if has_fest {
+        Rect { left: pad, top, right: w - pad, bottom: top + lh }
+    } else {
+        Rect { left: 0, top, right: w, bottom: top + lh }
+    };
+    let f1 = if has_fest { 0x0000 /*DT_LEFT*/ } else { 0x0001 /*DT_CENTER*/ } | base_flags;
+    // 第二行：左对齐（同优效日历）
     let mut r2 = Rect { left: pad, top: top + lh, right: w - pad, bottom: top + total };
-    let flags = 0x0000 /*DT_LEFT*/ | 0x0004 /*DT_VCENTER*/ | 0x0020 /*DT_SINGLELINE*/ | 0x8000 /*DT_NOPREFIX*/;
-    DrawTextW(hdc, w1.as_ptr(), w1.len() as i32, &mut r1, flags);
-    DrawTextW(hdc, w2.as_ptr(), w2.len() as i32, &mut r2, flags);
+    let f2 = 0x0000 /*DT_LEFT*/ | base_flags;
+    DrawTextW(hdc, w1.as_ptr(), w1.len() as i32, &mut r1, f1);
+    DrawTextW(hdc, w2.as_ptr(), w2.len() as i32, &mut r2, f2);
     SelectObject(hdc, old_font);
     DeleteObject(font);
 }
@@ -1592,7 +1604,7 @@ unsafe fn overlay_redraw() {
 
 /// 在内存 DC 上右对齐绘制两行时钟文字（白色、灰度抗锯齿、透明背景）。
 unsafe fn draw_overlay_text(hdc: *mut c_void, w: i32, h: i32) {
-    let (line1, line2) = clock_lines();
+    let (line1, line2, _) = clock_lines();
     let w1: Vec<u16> = line1.encode_utf16().collect();
     let w2: Vec<u16> = line2.encode_utf16().collect();
     let pad = (w / 28).max(2);

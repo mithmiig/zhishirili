@@ -609,7 +609,8 @@ unsafe fn calc_clock_layout(hwnd: Hwnd) -> (i32, i32, i32) {
     if h <= 6 {
         return (0, 0, 14);
     }
-    let mut fpx = ((h as f32) * 0.42).floor() as i32;
+    // 字号系数 0.35：40px 高任务栏 → 14px 字（原 0.42 → 16px，用户觉得偏大，调小更和谐）
+    let mut fpx = ((h as f32) * 0.35).floor() as i32;
     if fpx < 8 {
         fpx = 8;
     }

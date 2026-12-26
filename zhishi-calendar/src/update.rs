@@ -1,7 +1,7 @@
 //! 应用内自动更新：检查 GitHub Release → 后台下载并校验 → 关于页「立即更新」→ 助手进程替换并重启。
 //!
 //! 更新清单 update.json 作为 Release 附件发布：
-//!   https://github.com/mithmiig/zhishirili/releases/latest/download/update.json
+//!   https://github.com/mithmiig/fanrili/releases/latest/download/update.json
 //! 失败时回退 gh-proxy 镜像与 GitHub API。下载的 zip 使用清单中的 SHA-256 校验。
 
 use std::ffi::c_void;
@@ -18,7 +18,7 @@ use crate::store;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 // 凡日历：更新源指向自己的 fork（fork 未发布 Release 时检查会安全失败）；
 // 启动时的自动检查已在 main.rs 中关闭，仅保留「设置 → 关于」里的手动入口。
-const REPO: &str = "mithmiig/zhishirili";
+const REPO: &str = "mithmiig/fanrili";
 const TAG_PREFIX: &str = "https://github.com";
 const PROXY_PREFIX: &str = "https://gh-proxy.com/";
 

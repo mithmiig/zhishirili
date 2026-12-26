@@ -1,5 +1,5 @@
 /// 项目仓库地址（关于页「项目主页」按钮跳转；赞助二维码展示在仓库 README 中）。
-pub const REPO_URL: &str = "https://github.com/mithmiig/zhishirili";
+pub const REPO_URL: &str = "https://github.com/mithmiig/fanrili";
 
 pub mod anim;
 pub mod api;

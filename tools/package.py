@@ -37,7 +37,7 @@ for _s in (sys.stdout, sys.stderr):
 DIST = ROOT / "dist"
 STAGE_ROOT = DIST / "stage"
 STAGE = STAGE_ROOT / "ZhishiCalendar"
-REPO_URL = "https://github.com/mithmiig/zhishirili"
+REPO_URL = "https://github.com/mithmiig/fanrili"
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:

@@ -836,6 +836,9 @@ struct App {
     seq_search: u64,
     last_fetch: Option<Instant>,
     wx_loading: bool,
+    /// 节假日自动拉取：是否正在拉取 / 上次尝试时间（10~12 月缺下一年数据时每小时重试一次）
+    holiday_fetching: bool,
+    last_holiday_try: Option<Instant>,
 
     // 托盘 / 显隐
     visible: bool,
@@ -1069,6 +1072,7 @@ impl App {
                     }
                 }
                 NetMsg::Holiday(res) => {
+                    self.holiday_fetching = false;
                     if let Ok(d) = res {
                         holiday::store_online(&d);
                         self.ui.rebuild();
@@ -1101,10 +1105,30 @@ impl App {
     fn request_holiday_check(&mut self) {
         let tx = self.tx.clone();
         let year = self.ui.today.y;
+        self.holiday_fetching = true;
+        self.last_holiday_try = Some(Instant::now());
         holiday::spawn_fetch(year, move |res| {
             let _ = tx.send(NetMsg::Holiday(res));
             wake_ui();
         });
+    }
+
+    /// 每年 10~12 月（国务院通常在这时发布下一年放假通知）：
+    /// 若本地节假日数据还没覆盖到下一年，就每 1 小时自动重试一次拉取，直到成功写入为止。
+    fn maybe_holiday_refresh(&mut self) {
+        if self.mock_mode || self.holiday_fetching || std::env::var("ZHISHI_NO_HOLIDAY").is_ok() {
+            return;
+        }
+        if !(10..=12).contains(&self.ui.today.m) {
+            return;
+        }
+        if !holiday::needs_next_year(self.ui.today.y) {
+            return;
+        }
+        if self.last_holiday_try.is_some_and(|t| t.elapsed().as_secs() < 3600) {
+            return;
+        }
+        self.request_holiday_check();
     }
 
     /// 启动后后台检查更新（商店版不检查，由商店负责更新）。
@@ -2145,6 +2169,8 @@ fn run() -> windows_canvas::Result<()> {
         seq_search: 0,
         last_fetch: None,
         wx_loading: false,
+        holiday_fetching: false,
+        last_holiday_try: None,
         visible: false,
         was_active: false,
         settings_pinned: false,
@@ -2426,6 +2452,8 @@ fn run() -> windows_canvas::Result<()> {
                 let city = a.city.clone();
                 a.request_wx(city);
             }
+            // 每年 10~12 月：节假日数据缺下一年时自动每小时重试拉取，直到成功
+            a.maybe_holiday_refresh();
         }
 
         {

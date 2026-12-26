@@ -202,6 +202,14 @@ pub fn load_cache() -> Option<HolidayData> {
     }
 }
 
+/// 本地缓存的节假日是否还缺「下一年」的数据（每年 10~12 月自动重试拉取用）。
+pub fn needs_next_year(today_year: i32) -> bool {
+    match load_cache() {
+        Some(d) => d.max_year() < today_year + 1,
+        None => true,
+    }
+}
+
 pub fn save_cache(d: &HolidayData) {
     let f = cache_file();
     if let Some(dir) = f.parent() {

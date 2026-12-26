@@ -28,8 +28,6 @@ const CAL_TOP_LAND: f32 = 40.0;
 const PANEL_H_LAND: f32 = 452.0;
 /// 左右布局：6 行月历底部的自然面板高度（不再为弹窗预留整块底部空白）
 const PANEL_H_LAND_CAL: f32 = CAL_TOP_LAND - 128.5 + 186.5 + 6.0 * 42.0 + 5.0 * 2.0 + 12.0;
-/// 左右布局：悬停天气卡（含阴影）展开时的面板高度
-const PANEL_H_LAND_WXC: f32 = 440.0;
 
 pub const WEIGHT_NORMAL: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight(500);
@@ -386,7 +384,11 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
         p.set_alpha(1.0);
     }
 
-    // 悬停天气卡（z-index 60）
+    // 悬停天气卡（z-index 60）：高度约 269.34；左右布局下面板可能只有 ~391 高，
+    // 所以 y 按当前面板高度自适应：够高（竖版 668）时保持 125.5，不够时整体上移以免被底边裁掉。
+    // 悬停不改变面板高度（否则窗口上移会让指针相对内容下移、悬停丢失、面板缩回，来回抖动）。
+    const WX_CARD_H: f32 = 269.34;
+    let card_y = (ph - 8.0 - WX_CARD_H).min(125.5);
     let card_vis = ui.hover_wx || ui.wxc.v > 0.001;
     let card_ok = ui.settings.is_none() && ui.wxw.is_none();
     if card_vis && card_ok {
@@ -397,21 +399,21 @@ pub fn draw(p: &Painter, s: &DrawingSession, ui: &Ui) {
         } else {
             let k = 0.985 + 0.015 * ce;
             let ty = -5.0 * (1.0 - ce);
-            Matrix3x2::translation(-18.0, -125.5) * Matrix3x2::scale(k, k) * Matrix3x2::translation(18.0, 125.5 + ty)
+            Matrix3x2::translation(-18.0, -card_y) * Matrix3x2::scale(k, k) * Matrix3x2::translation(18.0, card_y + ty)
         };
         p.set_alpha(card_alpha);
         s.set_transform(&(m * base));
         let ch = match &ui.wx {
-            WxView::Ok(w) => ui_wx::draw_wx_card(p, s, 18.0, 125.5, w, true),
-            WxView::Loading { city } => ui_wx::draw_wx_card_msg(p, s, 18.0, 125.5, city, None, true, true),
+            WxView::Ok(w) => ui_wx::draw_wx_card(p, s, 18.0, card_y, w, true),
+            WxView::Loading { city } => ui_wx::draw_wx_card_msg(p, s, 18.0, card_y, city, None, true, true),
             WxView::Error { city, msg } => {
                 let mm = if msg.is_empty() { None } else { Some(msg.as_str()) };
-                ui_wx::draw_wx_card_msg(p, s, 18.0, 125.5, city, mm, false, true)
+                ui_wx::draw_wx_card_msg(p, s, 18.0, card_y, city, mm, false, true)
             }
         };
         // 卡片与上方 12px 桥接区（CSS .wxc::before）保持 hover
         if matches!(ui.hover, Some(Hot::WxTrigger) | Some(Hot::WxCard)) || ui.hover_wx {
-            ui.add_hot(Hot::WxCard, 18.0, 125.5 - 12.0, ui_wx::CARD_W, ch + 12.0);
+            ui.add_hot(Hot::WxCard, 18.0, card_y - 12.0, ui_wx::CARD_W, ch + 12.0);
         }
         s.set_transform(&base);
         p.set_alpha(1.0);
@@ -1197,12 +1199,10 @@ pub fn panel_height(p: &Painter, ui: &Ui) -> f32 {
         if ui.wxw.is_some() {
             h = h.max(PANEL_H_LAND);
         }
-        if ui.hover_wx
-            || ui.wxc.v > 0.001
-            || matches!(ui.hover, Some(Hot::WxTrigger) | Some(Hot::WxCard))
-        {
-            h = h.max(PANEL_H_LAND_WXC);
-        }
+        // 注意：悬停天气卡不再改变面板高度。以前悬停时会把面板从 ~391 撑高到 440，
+        // 窗口底边固定、顶边上移 49px → 指针相对内容下移 49px → 悬停落到别的区域 → 卡片消失、
+        // 面板缩回 → 指针又回到天气区 → 再次撑高……来回循环就是「抖动多次」。
+        // 现在面板高度恒定，卡片位置在 draw() 里按当前高度自适应上移（见 WX_CARD_H / card_y）。
         h
     } else {
         let m = almanac_metrics(p, ui, ALMANAC_TOP);

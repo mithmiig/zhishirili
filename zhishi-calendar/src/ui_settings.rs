@@ -484,7 +484,10 @@ fn draw_qw_input(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, bx: f3
     let bh = 32.0f32;
     ui.add_hot(hot, bx, by, bw, bh);
     let idx = if matches!(hot, Hot::QwHostInput) { 2 } else { 3 };
-    ui.edit_rects[idx].set(Some((bx, by, bw, bh)));
+    // 编辑框覆盖层用的是面板窗口客户区坐标：必须加上列表头/滚动/列偏移（hot_off），
+    // 否则编辑框会弹在面板左上角而不是输入框处，点输入框要点很多次才能点中它。
+    let (off_x, off_y) = ui.hot_off.get();
+    ui.edit_rects[idx].set(Some((bx + off_x, by + off_y, bw, bh)));
     p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
     if focused {
         p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);
@@ -513,7 +516,8 @@ fn draw_city_area(p: &Painter, s: &DrawingSession, st: &Settings, ui: &Ui, col_w
     // 搜索框
     let (bx, by, bw, bh) = (0.0f32, CITY_SEARCH_Y, col_w, 32.0f32);
     ui.add_hot(Hot::StInput, bx, by, bw, bh);
-    ui.edit_rects[1].set(Some((bx, by, bw, bh)));
+    let (off_x, off_y) = ui.hot_off.get();
+    ui.edit_rects[1].set(Some((bx + off_x, by + off_y, bw, bh)));
     p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().surface);
     if st.focus {
         p.stroke_rrect(s, bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 9.0, pal().accent_ring, 2.0);

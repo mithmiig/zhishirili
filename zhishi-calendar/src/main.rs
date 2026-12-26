@@ -840,6 +840,8 @@ struct App {
     // 托盘 / 显隐
     visible: bool,
     was_active: bool,
+    /// 右键菜单「设置…」打开的设置页：常驻显示，点击别处不自动收起（直到关闭/返回）
+    settings_pinned: bool,
     last_hide: Option<Instant>,
     last_toggle: Option<Instant>,
 
@@ -1205,6 +1207,7 @@ impl App {
         }
         self.visible = false;
         self.was_active = false;
+        self.settings_pinned = false;
         self.last_hide = Some(Instant::now());
         self.ui.pointer_leave();
         self.ui.hover = None;
@@ -1356,6 +1359,10 @@ impl App {
                     }
                 }
             }
+        }
+        // 设置页已退出（点了返回/收起等）→ 取消常驻，恢复正常「点外自动收起」
+        if self.settings_pinned && self.ui.settings.is_none() {
+            self.settings_pinned = false;
         }
     }
 
@@ -1700,6 +1707,8 @@ fn show_app_menu(app: &Rc<RefCell<App>>, hwnd: *mut c_void) {
                     a.sync_now();
                     a.show_panel();
                     a.ui.open_settings();
+                    // 从右键菜单进入设置：常驻显示，直到用户关闭/返回（左键面板的自动收起逻辑不变）
+                    a.settings_pinned = true;
                 }
                 3 => {
                     a.stop_clock();
@@ -1760,7 +1769,7 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
             if let Ok(mut a) = app.try_borrow_mut() {
                 if (wparam & 0xffff) != 0 {
                     a.was_active = true;
-                } else if a.visible && a.was_active && !a.dragging {
+                } else if a.visible && a.was_active && !a.dragging && !a.settings_pinned {
                     a.hide_panel();
                 }
             }
@@ -2025,7 +2034,7 @@ fn handle_message(app: &Rc<RefCell<App>>, hwnd: *mut c_void, msg: u32, wparam: u
                             let lb = unsafe { GetAsyncKeyState(1) } as u16 & 0x8000 != 0;
                             let rb = unsafe { GetAsyncKeyState(2) } as u16 & 0x8000 != 0;
                             let mb = unsafe { GetAsyncKeyState(4) } as u16 & 0x8000 != 0;
-                            if lb || rb || mb {
+                            if (lb || rb || mb) && !a.settings_pinned {
                                 a.hide_panel();
                             }
                         }
@@ -2138,6 +2147,7 @@ fn run() -> windows_canvas::Result<()> {
         wx_loading: false,
         visible: false,
         was_active: false,
+        settings_pinned: false,
         last_hide: None,
         last_toggle: None,
         clock_dll: std::ptr::null_mut(),

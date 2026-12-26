@@ -604,7 +604,8 @@ fn draw_todos_modal(p: &Painter, s: &DrawingSession, ui: &Ui, pw: f32, ph: f32, 
     if is_day {
         let (bx, by, bw, bh) = (x + 14.0, cy + 4.0, width - 28.0 - 64.0, 32.0f32);
         ui.add_hot(Hot::TodosInput, bx, by, bw, bh);
-        ui.edit_rects[0].set(Some((bx, by, bw, bh)));
+        let (off_x, off_y) = ui.hot_off.get();
+        ui.edit_rects[0].set(Some((bx + off_x, by + off_y, bw, bh)));
         p.fill_rrect(s, bx, by, bw, bh, 8.0, pal().panel_top);
         if tm.focus {
             p.stroke_rrect(s, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.5, pal().accent, 1.0);

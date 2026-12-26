@@ -290,7 +290,10 @@ const GWL_STYLE: i32 = -16;
 const GW_HWNDNEXT: u32 = 2;
 const WS_VISIBLE: isize = 0x1000_0000;
 /// 时钟文字左右内边距（像素）
-const CLOCK_PAD: i32 = 4;
+const CLOCK_PAD: i32 = 6;
+/// 额外留白（像素）：实测 GetTextExtentPoint32W 返回的步进宽度比真实绘制墨迹窄 1~3px，
+/// 再加几像素缓冲，避免最后一列笔画被裁（如「周六」的「六」）。
+const CLOCK_EXTRA: i32 = 8;
 
 // UpdateLayeredWindow 按像素 alpha 用
 const ULW_ALPHA: u32 = 0x0000_0002;
@@ -614,7 +617,7 @@ unsafe fn calc_clock_layout(hwnd: Hwnd) -> (i32, i32, i32) {
             // 测量失败：保持现状
             return (wr.right - wr.left, h, fpx);
         }
-        let want = tw + CLOCK_PAD * 2;
+        let want = tw + CLOCK_PAD * 2 + CLOCK_EXTRA;
         if want <= 480 || fpx <= 9 {
             return (want.max(73).min(480), h, fpx);
         }
@@ -1085,9 +1088,12 @@ unsafe fn taskbar_is_light(_hwnd: Hwnd) -> bool {
     apps_use_light_theme()
 }
 
-/// 自绘背景色：深色任务栏用固定 navy（COLORREF 0x00BBGGRR，≈RGB(26,40,64)）。
+/// 自绘背景色（COLORREF 0x00BBGGRR）。
+/// 实测任务栏（DWM 合成）会把子窗口画面与毛玻璃背景按约 0.72:0.28 混合：
+/// 原来填 RGB(26,40,64) 实际显示成 (44,70,114)，比旁边的任务栏 (27,41,64) 明显发亮。
+/// 任务栏自身底色接近纯黑，所以这里填纯黑，混合后正好与旁边的任务栏颜色一致。
 unsafe fn taskbar_bg_color(_hwnd: Hwnd) -> u32 {
-    0x0040_281A
+    0x0000_0000
 }
 
 unsafe fn notify_toggle() {

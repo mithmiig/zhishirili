@@ -1,7 +1,9 @@
 //! 法定节假日在线数据（凡日历双源策略）：
 //! 启动时优先读取本地缓存（`%LOCALAPPDATA%\ZhishiCalendar\holidays.json`），
 //! 有数据且覆盖下一年时不再重复请求；缺失或过期时在线拉取一次并写回本地。
-//! 在线拉取顺序：原作者源（有效且覆盖 `今年+1` 才采用）→ `NateScarlet/holiday-cn` 兜底。
+//! 在线拉取顺序：自己的仓库 `mithmiig/fanrili` 的 `data/holidays.json`（多镜像）
+//!   → 原作者仓库（备份兜底）→ `NateScarlet/holiday-cn` 兜底。
+//! 每年国务院发布下一年放假通知后，只需改仓库里的 `data/holidays.json` 并提交即可。
 //! 拉取失败（离线 / 网络异常）时直接回退内置数据与已有缓存。
 
 use std::path::PathBuf;
@@ -39,7 +41,20 @@ pub struct HolidayData {
     pub fetched_at: u64,
 }
 
-/// 在线数据地址（主源，原作者仓库）：优先 jsDelivr 国内可用的节点，其次 gh-proxy 镜像（国内直连 GitHub raw 不稳）。
+/// 主源：自己的仓库 `mithmiig/fanrili` 的 data/holidays.json（每年放假通知发布后改这个文件）。
+/// 依次尝试多个镜像：jsDelivr 国内节点 → GitHub 加速镜像（gh-proxy / ghfast / ghproxy）→ 直连 raw。
+const OWN_URLS: [&str; 8] = [
+    "https://gcore.jsdelivr.net/gh/mithmiig/fanrili@main/data/holidays.json",
+    "https://testingcf.jsdelivr.net/gh/mithmiig/fanrili@main/data/holidays.json",
+    "https://fastly.jsdelivr.net/gh/mithmiig/fanrili@main/data/holidays.json",
+    "https://cdn.jsdelivr.net/gh/mithmiig/fanrili@main/data/holidays.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/mithmiig/fanrili/main/data/holidays.json",
+    "https://ghfast.top/https://raw.githubusercontent.com/mithmiig/fanrili/main/data/holidays.json",
+    "https://ghproxy.net/https://raw.githubusercontent.com/mithmiig/fanrili/main/data/holidays.json",
+    "https://raw.githubusercontent.com/mithmiig/fanrili/main/data/holidays.json",
+];
+
+/// 备用源：原作者仓库（自己的源都不可用时兜底）：jsDelivr 国内节点 + gh-proxy 镜像。
 const URLS: [&str; 3] = [
     "https://gcore.jsdelivr.net/gh/Mad-hu/zhishi-calendar@main/data/holidays.json",
     "https://testingcf.jsdelivr.net/gh/Mad-hu/zhishi-calendar@main/data/holidays.json",
@@ -224,6 +239,21 @@ pub fn spawn_fetch(today_year: i32, send: impl FnOnce(Result<HolidayData, String
         .stack_size(128 * 1024)
         .spawn(move || {
             let mut last = String::from("获取失败");
+            // 1) 自己的仓库（多个镜像依次尝试）
+            for u in OWN_URLS {
+                match net::get_url(u, 8000, 256 * 1024) {
+                    Ok(raw) => match serde_json::from_slice::<HolidayData>(&raw) {
+                        Ok(d) if d.valid() && d.max_year() >= today_year + 1 => {
+                            send(Ok(d));
+                            return;
+                        }
+                        Ok(_) => last = "自己的源未覆盖次年".into(),
+                        Err(_) => last = "节假日数据解析失败".into(),
+                    },
+                    Err(e) => last = e,
+                }
+            }
+            // 2) 原作者仓库（备份兜底）
             for u in URLS {
                 match net::get_url(u, 8000, 256 * 1024) {
                     Ok(raw) => match serde_json::from_slice::<HolidayData>(&raw) {
